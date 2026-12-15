@@ -76,10 +76,31 @@ private val scheme=darkColorScheme(primary=ice,onPrimary=ink,background=ink,surf
 class MainActivity:ComponentActivity(){
  override fun onCreate(savedInstanceState:Bundle?){
   super.onCreate(savedInstanceState);window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
-  setContent{GlassTheme{Setup()}}
+  // Initialize the camera provider only, without binding/opening a camera.
+  if(androidx.core.content.ContextCompat.checkSelfPermission(this,android.Manifest.permission.CAMERA)==android.content.pm.PackageManager.PERMISSION_GRANTED){
+   try{androidx.camera.lifecycle.ProcessCameraProvider.getInstance(applicationContext)}catch(_:Exception){}
+  }
+  setContent{GlassTheme{Startup()}}
  }
- @Composable private fun Setup(){
-  var apps by remember{mutableStateOf(emptyList<AppEntry>())}
+ @Composable private fun Startup(){
+  var apps by remember{mutableStateOf<List<AppEntry>?>(null)}
+  var failed by remember{mutableStateOf(false)}
+  val version=remember{packageManager.getPackageInfo(packageName,0).versionName.orEmpty()}
+  LaunchedEffect(Unit){
+   try{apps=withContext(Dispatchers.IO){Vault.apps(this@MainActivity)}}catch(e:kotlinx.coroutines.CancellationException){throw e}catch(_:Exception){failed=true;apps=emptyList()}
+  }
+  val ready=apps
+  if(ready==null){
+   Column(Modifier.fillMaxWidth().padding(28.dp),horizontalAlignment=Alignment.CenterHorizontally,verticalArrangement=Arrangement.spacedBy(14.dp)){
+    ScanGlyph(false,false)
+    Text("GlassFaceLock",style=MaterialTheme.typography.headlineMedium,fontWeight=FontWeight.SemiBold)
+    Text("Version "+version,color=ice)
+    LinearProgressIndicator(modifier=Modifier.width(150.dp))
+    Text("Loading your apps…",style=MaterialTheme.typography.bodySmall)
+   }
+  }else Setup(ready,version,failed)
+ }
+ @Composable private fun Setup(apps:List<AppEntry>,version:String,loadFailed:Boolean){
   var selected by remember{mutableStateOf(Vault.selected(this))}
   var enabled by remember{mutableStateOf(Vault.enabled(this))}
   var hasPin by remember{mutableStateOf(Vault.hasPin(this))}
@@ -93,11 +114,12 @@ class MainActivity:ComponentActivity(){
   val monitor by ForegroundMonitor.status.collectAsState()
   val filtered=remember(apps,query,selected){apps.filter{it.label.contains(query.trim(),true)||it.pkg.contains(query.trim(),true)}.sortedWith(compareBy<AppEntry>{it.pkg !in selected}.thenBy{it.label.lowercase()})}
   val focus=LocalFocusManager.current
-  LaunchedEffect(Unit){apps=withContext(Dispatchers.IO){Vault.apps(this@MainActivity)}}
+  val scanReport by ScanDiagnostics.report.collectAsState()
   LazyColumn(Modifier.fillMaxSize().padding(horizontal=18.dp),contentPadding=PaddingValues(vertical=24.dp),verticalArrangement=Arrangement.spacedBy(12.dp)){
    item{
     Text("GlassFaceLock",style=MaterialTheme.typography.headlineLarge,fontWeight=FontWeight.Bold)
-    Text("Personal app convenience gate",color=ice)
+    Text("Version "+version+" · Personal app convenience gate",color=ice)
+    if(loadFailed)Text("App list could not load. Close and reopen to retry.",color=MaterialTheme.colorScheme.error)
     Spacer(Modifier.height(12.dp))
     GlassCard{
      Text(if(enabled&&monitor.connected)"Automatic gate enabled" else if(enabled)"Monitor not connected" else "Automatic gate off",style=MaterialTheme.typography.titleMedium,fontWeight=FontWeight.SemiBold)
@@ -142,6 +164,13 @@ class MainActivity:ComponentActivity(){
       }){Text("Remove face template")}
      }
      if(status.isNotEmpty())Text(status,color=ice)
+    }
+   }
+   item{
+    GlassCard{
+     Text("Last face scan",fontWeight=FontWeight.SemiBold)
+     Text(scanReport.summary)
+     Text("Local session diagnostics only. No images, face scores or history saved.",style=MaterialTheme.typography.bodySmall)
     }
    }
    item{
@@ -240,7 +269,7 @@ class GateActivity:ComponentActivity(){
  }
  private fun accept(){
   scanning=false
-  if(passed||isFinishing||getSystemService(KeyguardManager::class.java).isKeyguardLocked)return
+  if(passed||isFinishing||!lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)||getSystemService(KeyguardManager::class.java).isKeyguardLocked)return
   passed=true;success=true;message="Unlocked"
  }
  private fun complete(){
@@ -262,27 +291,34 @@ class GateActivity:ComponentActivity(){
   val scope=rememberCoroutineScope()
   val label=remember(pkg){try{packageManager.getApplicationLabel(packageManager.getApplicationInfo(pkg,0)).toString()}catch(_:Exception){"Selected app"}}
   LaunchedEffect(Unit){while(true){seconds=Vault.waitSeconds(this@GateActivity);delay(1000)}}
-  LaunchedEffect(success){if(success){delay(320);complete()}}
-  val enrolled=remember{FaceStore.load(this@GateActivity)}
-  LaunchedEffect(Unit){if(enrolled!=null&&androidx.core.content.ContextCompat.checkSelfPermission(this@GateActivity,android.Manifest.permission.CAMERA)==android.content.pm.PackageManager.PERMISSION_GRANTED){scanning=true;message="Front camera is checking your face."}else if(enrolled==null)message="Enroll your face again in settings for the updated scanner, or use PIN."}
+  LaunchedEffect(success){if(success){delay(180);complete()}}
+  var enrolled by remember{mutableStateOf<List<FloatArray>?>(null)}
+  var loadingTemplate by remember{mutableStateOf(true)}
+  LaunchedEffect(Unit){
+   val loaded=withContext(Dispatchers.IO){FaceStore.load(this@GateActivity)}
+   enrolled=loaded;loadingTemplate=false
+   if(loaded!=null&&androidx.core.content.ContextCompat.checkSelfPermission(this@GateActivity,android.Manifest.permission.CAMERA)==android.content.pm.PackageManager.PERMISSION_GRANTED){
+    if(lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)){scanning=true;message="Front camera is checking your face."}
+   }else if(loaded==null)message="Enroll your face in settings, or use PIN."
+  }
   Column(Modifier.fillMaxWidth().padding(24.dp),verticalArrangement=Arrangement.spacedBy(14.dp)){
    Text("GlassFaceLock",color=ice,style=MaterialTheme.typography.titleMedium)
    GlassCard{
-    ScanGlyph(waiting||scanning,success)
+    ScanGlyph(waiting||scanning||loadingTemplate,success)
     Text(if(success)"Unlocked" else "Unlock $label",style=MaterialTheme.typography.headlineSmall,fontWeight=FontWeight.Bold)
-    if(!scanning||success)Text(message)
+    if(loadingTemplate)Text("Preparing face check…") else if(!scanning||success)Text(message)
     if(!success){
      if(scanning&&enrolled!=null){
-      FaceScanner(enroll=false,templates=enrolled,onDone={
+      FaceScanner(enroll=false,templates=enrolled.orEmpty(),onDone={
        scanning=false;accept()
       },onError={reason->
        scanning=false;cameraAttempts++;message=reason
       },onCancel={scanning=false;message="Enter PIN or retry camera."})
-     }else if(enrolled!=null&&cameraAttempts<3){
+     }else if(!loadingTemplate&&enrolled!=null&&cameraAttempts<3){
       OutlinedButton(onClick={scanning=true},modifier=Modifier.fillMaxWidth()){Text("Scan face (experimental)")}
      }
-     if(!scanning)OutlinedButton(enabled=!waiting&&!busy&&failures<3,onClick={authenticate()},modifier=Modifier.fillMaxWidth()){Text(if(waiting)"Authenticating…" else "Use Android biometric")}
-     if(!scanning){
+     if(!scanning&&!loadingTemplate)OutlinedButton(enabled=!waiting&&!busy&&failures<3,onClick={authenticate()},modifier=Modifier.fillMaxWidth()){Text(if(waiting)"Authenticating…" else "Use Android biometric")}
+     if(!scanning&&!loadingTemplate){
      PinField("PIN",pin,{pin=it})
      if(seconds>0)Text("Try PIN again in $seconds seconds")
      Button(enabled=!scanning&&!waiting&&!busy&&seconds==0L&&Vault.validPin(pin),onClick={

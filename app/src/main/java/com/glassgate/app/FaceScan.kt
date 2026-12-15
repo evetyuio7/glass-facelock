@@ -31,6 +31,8 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.nio.ByteBuffer
 import java.security.KeyStore
 import java.util.concurrent.Executors
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -112,12 +114,15 @@ object FaceMath {
   val mean=a.average().toFloat();if(mean<38f||mean>225f)return null
   var variance=0f;for(v in a)variance+=(v-mean)*(v-mean)
   if(variance/a.size<80f)return null
-  // Remove some slow lighting variation before normalization, retaining face structure.
+  // Same local mean as v1.4, computed with a summed-area table.
+  val integral=FloatArray(25*25)
+  for(y in 0..23){var row=0f;for(x in 0..23){row+=a[y*24+x];integral[(y+1)*25+x+1]=integral[y*25+x+1]+row}}
   val out=FloatArray(a.size)
   for(y in 0..23)for(x in 0..23){
-   var sum=0f;var n=0
-   for(j in max(0,y-2)..min(23,y+2))for(i in max(0,x-2)..min(23,x+2)){sum+=a[j*24+i];n++}
-   val k=y*24+x;out[k]=.75f*(a[k]-mean)+.25f*(a[k]-sum/n)
+   val x0=max(0,x-2);val x1=min(24,x+3);val y0=max(0,y-2);val y1=min(24,y+3)
+   val sum=integral[y1*25+x1]-integral[y0*25+x1]-integral[y1*25+x0]+integral[y0*25+x0]
+   val n=(x1-x0)*(y1-y0);val k=y*24+x
+   out[k]=.75f*(a[k]-mean)+.25f*(a[k]-sum/n)
   }
   val norm=sqrt(out.sumOf{(it*it).toDouble()}.toFloat());if(norm<1f)return null
   for(i in out.indices)out[i]/=norm
@@ -149,13 +154,23 @@ class EnrollmentActivity:ComponentActivity(){
   }}
  }
 }
+data class ScanReport(val summary:String="No scan in this app session.")
+object ScanDiagnostics{
+ private val mutable=MutableStateFlow(ScanReport())
+ val report=mutable.asStateFlow()
+ fun update(text:String){mutable.value=ScanReport(text)}
+}
+private object ScanWorker{
+ // Shared single worker remains idle between scans. It never opens a camera.
+ val executor=Executors.newSingleThreadExecutor()
+}
 @androidx.annotation.OptIn(androidx.camera.core.ExperimentalGetImage::class)
 @Composable internal fun FaceScanner(enroll:Boolean,templates:List<FloatArray>,onDone:(List<FloatArray>)->Unit,onError:(String)->Unit,onCancel:()->Unit){
  val context=LocalContext.current
  val activity=context as ComponentActivity
  var permission by remember{mutableStateOf(ContextCompat.checkSelfPermission(context,Manifest.permission.CAMERA)==PackageManager.PERMISSION_GRANTED)}
  val request=rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()){permission=it}
- var status by remember{mutableStateOf("Look straight at the front camera")}
+ var status by remember{mutableStateOf("Starting front camera…")}
  var count by remember{mutableIntStateOf(0)}
  val latestDone by rememberUpdatedState(onDone)
  val latestError by rememberUpdatedState(onError)
@@ -165,68 +180,128 @@ class EnrollmentActivity:ComponentActivity(){
   TextButton(onClick=onCancel){Text("Cancel / use PIN")}
   return
  }
- Text("Front camera active",style=MaterialTheme.typography.labelMedium)
+ Text("Front camera · on-device",style=MaterialTheme.typography.labelMedium)
  Text(status,style=MaterialTheme.typography.bodyMedium)
  if(enroll)LinearProgressIndicator(progress={count/5f},modifier=Modifier.fillMaxWidth())
  TextButton(onClick=onCancel){Text(if(enroll)"Cancel" else "Use PIN instead")}
- LaunchedEffect(Unit){delay(if(enroll)45_000 else 16_000);latestError("Scan timed out. Try again or use PIN.")}
  DisposableEffect(activity){
-  val executor=Executors.newSingleThreadExecutor()
-  val detector=FaceDetection.getClient(FaceDetectorOptions.Builder().setPerformanceMode(if(enroll)FaceDetectorOptions.PERFORMANCE_MODE_ACCURATE else FaceDetectorOptions.PERFORMANCE_MODE_FAST)
-   .setLandmarkMode(FaceDetectorOptions.LANDMARK_MODE_ALL)
+  val executor=ScanWorker.executor
+  val main=ContextCompat.getMainExecutor(context)
+  val handler=android.os.Handler(android.os.Looper.getMainLooper())
+  fun detector(mode:Int)=FaceDetection.getClient(FaceDetectorOptions.Builder()
+   .setPerformanceMode(mode).setLandmarkMode(FaceDetectorOptions.LANDMARK_MODE_ALL)
    .setClassificationMode(FaceDetectorOptions.CLASSIFICATION_MODE_ALL).enableTracking().build())
+  val fast=detector(if(enroll)FaceDetectorOptions.PERFORMANCE_MODE_ACCURATE else FaceDetectorOptions.PERFORMANCE_MODE_FAST)
+  var accurate:com.google.mlkit.vision.face.FaceDetector?=null
+  var useAccurate=enroll
   val future=ProcessCameraProvider.getInstance(context)
   var provider:ProcessCameraProvider?=null
-  val disposed=AtomicBoolean(false);val completed=AtomicBoolean(false);var openSeen=false;var closedSeen=false;var blinkAt=0L;var lastSample=0L;var tracked:Int?=null
+  val disposed=AtomicBoolean(false);val completed=AtomicBoolean(false)
+  val started=SystemClock.elapsedRealtime()
+  var firstFrame=0L;var firstFace=0L;var frames=0;var unusable=0
+  var lastSample=0L;var tracked:Int?=null;var openSeen=false;var closedSeen=false;var blinkAt=0L;var good=0
   val samples=mutableListOf<FloatArray>()
-  var good=0
-  val main=ContextCompat.getMainExecutor(context)
-  val analysis=ImageAnalysis.Builder().setTargetResolution(android.util.Size(640,480)).setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST).build()
+  fun resetBlink(){tracked=null;openSeen=false;closedSeen=false;blinkAt=0;good=0}
+  fun report(reason:String){
+   val now=SystemClock.elapsedRealtime()
+   val camera=if(firstFrame==0L)"no frame" else "${firstFrame-started} ms"
+   val face=if(firstFace==0L)"not detected" else "${firstFace-started} ms"
+   ScanDiagnostics.update("$reason · camera $camera · first face $face · total ${now-started} ms · $frames frames")
+  }
+  fun ui(text:String){main.execute{if(!disposed.get()&&!completed.get()&&status!=text)status=text}}
+  fun improveDetector(){
+   if(enroll||useAccurate||unusable<6)return
+   // A second detection mode can recover missing landmarks without changing match thresholds.
+   accurate=detector(FaceDetectorOptions.PERFORMANCE_MODE_ACCURATE)
+   useAccurate=true;unusable=0;resetBlink()
+   ui("Refining face detection · look straight ahead")
+  }
+  val timeout=Runnable{
+   if(!disposed.get()&&completed.compareAndSet(false,true)){
+    executor.execute{report("Timed out")}
+    latestError("Scan timed out. Use PIN or retry.")
+   }
+  }
+  handler.postDelayed(timeout,if(enroll)45_000L else 14_000L)
+  val analysis=ImageAnalysis.Builder().setTargetResolution(android.util.Size(640,480))
+   .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST).build()
   analysis.setAnalyzer(executor){image->
    if(disposed.get()||completed.get()){image.close();return@setAnalyzer}
    try{
     val media=image.image
     if(media==null){image.close();return@setAnalyzer}
     val frame=LumaFrame(image)
-    detector.process(InputImage.fromMediaImage(media,image.imageInfo.rotationDegrees)).addOnSuccessListener(main){faces->
-     if(disposed.get()||completed.get())return@addOnSuccessListener
-     val face=faces.singleOrNull()
-     if(face==null||abs(face.headEulerAngleY)>18||abs(face.headEulerAngleZ)>18||abs(face.headEulerAngleX)>20){
-      openSeen=false;closedSeen=false;blinkAt=0;good=0;tracked=null;status="Look straight at the camera · one face";return@addOnSuccessListener
+    if(firstFrame==0L){firstFrame=SystemClock.elapsedRealtime();ui("Look straight at the camera")}
+    frames++
+    val activeDetector=if(useAccurate&&!enroll)accurate?:fast else fast
+    activeDetector.process(InputImage.fromMediaImage(media,image.imageInfo.rotationDegrees))
+     .addOnCompleteListener(executor){task->
+      try{
+       if(disposed.get()||completed.get())return@addOnCompleteListener
+       if(!task.isSuccessful){unusable++;improveDetector();ui("Face detection unavailable · try PIN");return@addOnCompleteListener}
+       val face=task.result.singleOrNull()
+       if(face!=null&&firstFace==0L)firstFace=SystemClock.elapsedRealtime()
+       if(face==null||abs(face.headEulerAngleY)>18||abs(face.headEulerAngleZ)>18||abs(face.headEulerAngleX)>20){
+        resetBlink();unusable++;improveDetector();ui("Look straight at the camera · one face");return@addOnCompleteListener
+       }
+       if(tracked!=null&&face.trackingId!=tracked)resetBlink()
+       tracked=face.trackingId
+       val l=face.leftEyeOpenProbability;val r=face.rightEyeOpenProbability
+       val now=SystemClock.elapsedRealtime()
+       if(l==null||r==null){good=0;unusable++;improveDetector();ui("Hold your face in even light");return@addOnCompleteListener}
+       if(l>.7f&&r>.7f){if(openSeen&&closedSeen){blinkAt=now;closedSeen=false};openSeen=true}
+       else if(openSeen&&l<.35f&&r<.35f)closedSeen=true
+       if(!enroll&&(blinkAt==0L||now-blinkAt>3500)){
+        good=0;ui(if(closedSeen)"Open your eyes" else "Blink once, then look straight ahead")
+        // Missing eye landmarks are distinct from merely waiting for a blink.
+        if(face.getLandmark(FaceLandmark.LEFT_EYE)==null||face.getLandmark(FaceLandmark.RIGHT_EYE)==null){unusable++;improveDetector()}
+        return@addOnCompleteListener
+       }
+       if(l<.65f||r<.65f){good=0;return@addOnCompleteListener}
+       val d=try{FaceMath.descriptor(frame,face)}catch(_:Exception){null}
+       if(d==null){good=0;unusable++;improveDetector();ui("Move a little closer into even lighting");return@addOnCompleteListener}
+       if(enroll){
+        if(now-lastSample>850&&l>.7f&&r>.7f){
+         samples.add(d);lastSample=now;val n=samples.size
+         main.execute{if(!disposed.get()){count=n;status="Captured $n/5 · slightly vary your head position"}}
+         if(n==5&&completed.compareAndSet(false,true)){
+          val result=samples.toList();report("Enrollment samples captured")
+          main.execute{if(!disposed.get())latestDone(result)}
+         }
+        }
+       }else{
+        val scores=templates.map{FaceMath.similarity(it,d)}.sortedDescending()
+        if(scores.size>=2&&scores[0]>=.86f&&scores[1]>=.80f){
+         unusable=0;good++;ui("Checking local face template…")
+         if(good>=3&&completed.compareAndSet(false,true)){
+          report("Face match")
+          main.execute{if(!disposed.get())latestDone(emptyList())}
+         }
+        }else{
+         good=0;unusable++;improveDetector();ui("Face not matched · steady lighting or PIN")
+        }
+       }
+      }catch(_:Exception){ui("Frame could not be analyzed · use PIN or retry")}
+      finally{image.close()}
      }
-     if(tracked!=null&&face.trackingId!=tracked){openSeen=false;closedSeen=false;blinkAt=0;good=0}
-     tracked=face.trackingId
-     val l=face.leftEyeOpenProbability;val r=face.rightEyeOpenProbability
-     val now=SystemClock.elapsedRealtime()
-     if(l!=null&&r!=null){
-      if(l>.7f&&r>.7f){if(openSeen&&closedSeen){blinkAt=now;closedSeen=false};openSeen=true}
-      else if(openSeen&&l<.35f&&r<.35f)closedSeen=true
-     }
-     if(!enroll&&(blinkAt==0L||now-blinkAt>3500)){status="Blink once, then look straight ahead";good=0;return@addOnSuccessListener}
-     if(l==null||r==null||l<.65f||r<.65f){good=0;return@addOnSuccessListener}
-     val d=try{FaceMath.descriptor(frame,face)}catch(_:Exception){null}
-     if(d==null){good=0;status="Move a little closer into even lighting";return@addOnSuccessListener}
-     if(enroll){
-      if(now-lastSample>850&&l!=null&&r!=null&&l>.7f&&r>.7f){
-       samples.add(d);lastSample=now;count=samples.size;status="Captured ${samples.size}/5 · slightly vary your head position"
-       if(samples.size==5){completed.set(true);latestDone(samples.toList())}
-      }
-     }else{
-      val scores=templates.map{FaceMath.similarity(it,d)}.sortedDescending()
-      if(scores.size>=2&&scores[0]>=.86f&&scores[1]>=.80f){good++;status="Checking local face template…";if(good>=3){completed.set(true);latestDone(emptyList())}}
-      else{good=0;status="Face not matched · try steady lighting or use PIN"}
-     }
-    }.addOnFailureListener(main){if(!disposed.get()&&!completed.get())status="Face detection unavailable"}
-     .addOnCompleteListener(main){image.close()}
-   }catch(_:Exception){image.close();main.execute{if(!disposed.get()&&!completed.get())latestError("Camera frame unavailable.")}}
+   }catch(_:Exception){image.close();ui("Camera frame unavailable · use PIN or retry")}
   }
   future.addListener({
-   if(!disposed.get())try{
+   if(!disposed.get()&&!completed.get())try{
     provider=future.get()
-    // Analysis only: no preview surface, and the OS camera indicator stays visible.
+    // No preview surface and no camera binding outside this visible screen.
     provider!!.bindToLifecycle(activity,CameraSelector.DEFAULT_FRONT_CAMERA,analysis)
-   }catch(_:Exception){latestError("Front camera unavailable. Use PIN.")}
+   }catch(_:Exception){
+    if(completed.compareAndSet(false,true)){executor.execute{report("Camera unavailable")};latestError("Front camera unavailable. Use PIN.")}
+   }
   },main)
-  onDispose{disposed.set(true);analysis.clearAnalyzer();provider?.unbind(analysis);detector.close();executor.shutdown()}
+  onDispose{
+   disposed.set(true);handler.removeCallbacks(timeout);analysis.clearAnalyzer()
+   try{provider?.unbind(analysis)}catch(_:Exception){}
+   executor.execute{
+    if(!completed.get())report("Scan cancelled")
+    fast.close();accurate?.close()
+   }
+  }
  }
 }
