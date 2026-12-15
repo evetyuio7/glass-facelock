@@ -51,7 +51,7 @@ internal object SFaceEngine{
   fun point(type:Int)=face.getLandmark(type)?.position
   val e1=point(FaceLandmark.LEFT_EYE)?:return null;val e2=point(FaceLandmark.RIGHT_EYE)?:return null
   val nose=point(FaceLandmark.NOSE_BASE)?:return null
-  val m1=point(FaceLandmark.LEFT_MOUTH)?:return null;val m2=point(FaceLandmark.RIGHT_MOUTH)?:return null
+  val m1=point(FaceLandmark.MOUTH_LEFT)?:return null;val m2=point(FaceLandmark.MOUTH_RIGHT)?:return null
   val eyes=listOf(e1,e2).sortedBy{it.x};val mouths=listOf(m1,m2).sortedBy{it.x}
   val points=listOf(eyes[0],eyes[1],nose,mouths[0],mouths[1])
   val dest=arrayOf(floatArrayOf(38.2946f,51.6963f),floatArrayOf(73.5318f,51.5014f),floatArrayOf(56.0252f,71.7366f),floatArrayOf(41.5493f,92.3655f),floatArrayOf(70.7299f,92.2041f))
