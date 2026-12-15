@@ -13,11 +13,11 @@ enum class CaptureGroup(val title:String,val instruction:String){
 }
 data class FaceSample(val group:CaptureGroup,val yaw:Float,val light:Float,val values:FloatArray)
 object FaceSamples{
- const val LENGTH=576
+ const val LENGTH=128
  const val PER_GROUP=5
  const val MAX=30
  private const val BYTES=12+LENGTH*4
- fun valid(s:FaceSample):Boolean=s.values.size==LENGTH&&s.values.all(Float::isFinite)&&
+ fun valid(s:FaceSample):Boolean=s.values.size==LENGTH&&s.values.all(Float::isFinite)&&s.values.sumOf{(it*it).toDouble()} in .95..1.05&&
    s.yaw.isFinite()&&abs(s.yaw)<=18f&&s.light.isFinite()&&s.light in 38f..225f
  fun validate(samples:List<FaceSample>){
   require(samples.size<=MAX&&samples.all(::valid))
@@ -40,17 +40,12 @@ object FaceSamples{
  }
  fun decode(bytes:ByteArray,version:Int):List<FaceSample>{
   val buf=ByteBuffer.wrap(bytes)
-  val result=if(version==2){
-   require(bytes.size==5*LENGTH*4)
-   List(5){FaceSample(CaptureGroup.FRONT,0f,128f,FloatArray(LENGTH){buf.getFloat()})}
-  }else{
-   require(version==3&&bytes.size>=4)
-   val n=buf.getInt()
-   require(n in 0..MAX&&bytes.size==4+n*BYTES)
-   List(n){
-    val group=CaptureGroup.entries[buf.getInt()];val yaw=buf.getFloat();val light=buf.getFloat()
-    FaceSample(group,yaw,light,FloatArray(LENGTH){buf.getFloat()})
-   }
+  require(version==4&&bytes.size>=4)
+  val n=buf.getInt()
+  require(n in 0..MAX&&bytes.size==4+n*BYTES)
+  val result=List(n){
+   val group=CaptureGroup.entries[buf.getInt()];val yaw=buf.getFloat();val light=buf.getFloat()
+   FaceSample(group,yaw,light,FloatArray(LENGTH){buf.getFloat()})
   }
   validate(result);return result
  }
@@ -59,8 +54,8 @@ object FaceSamples{
  fun candidates(samples:List<FaceSample>,yaw:Float,light:Float):List<FaceSample>{
   if(samples.size<2)return samples
   val ranked=samples.sortedBy{abs(it.yaw-yaw)*2.5f+abs(it.light-light)*.18f}
-  val near=ranked.filter{abs(it.yaw-yaw)<=12f&&abs(it.light-light)<=65f}
-  return if(near.size>=2)near else ranked
+  // Lighting is not a hard filter for learned identity embeddings.
+  return ranked
  }
  fun poseAllowed(group:CaptureGroup,yaw:Float):Boolean=when(group){
   CaptureGroup.LEFT->yaw in 8f..18f

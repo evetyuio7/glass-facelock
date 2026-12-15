@@ -2,7 +2,7 @@ plugins { id("com.android.application"); id("org.jetbrains.kotlin.android"); id(
 android {
  namespace = "com.glassgate.app"
  compileSdk = 35
- defaultConfig { applicationId = "com.glassgate.app"; minSdk = 33; targetSdk = 34; versionCode = 7; versionName = "1.6" }
+ defaultConfig { applicationId = "com.glassgate.app"; minSdk = 33; targetSdk = 34; versionCode = 8; versionName = "2.0" }
  buildFeatures { compose = true }
  compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
 }
@@ -19,5 +19,6 @@ dependencies {
  implementation("androidx.camera:camera-lifecycle:1.4.1")
  implementation("androidx.camera:camera-view:1.4.1")
  implementation("com.google.mlkit:face-detection:16.1.7")
+ implementation("com.microsoft.onnxruntime:onnxruntime-android:1.20.0")
  testImplementation("junit:junit:4.13.2")
 }

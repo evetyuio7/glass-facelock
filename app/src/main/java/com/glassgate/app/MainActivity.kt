@@ -205,7 +205,7 @@ class MainActivity:ComponentActivity(){
        listOf(0,15,30,60,300).forEach{n->FilterChip(selected=seconds==n,onClick={seconds=n;Vault.interval(this@MainActivity,a.pkg,n)},label={Text(if(n==0)"0s" else if(n==300)"5m" else "${n}s")})}
       }
      }
-     TextButton(enabled=hasPin&&a.pkg in selected,onClick={startActivity(Intent(this@MainActivity,GateActivity::class.java).putExtra("pkg",a.pkg).putExtra("launch",true))}){Text("Open with GlassFaceLock")}
+     TextButton(enabled=hasPin&&a.pkg in selected,onClick={startActivity(Intent(this@MainActivity,GateActivity::class.java).putExtra("pkg",a.pkg).putExtra("launch",true).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK))}){Text("Open with GlassFaceLock")}
     }
    }
    }
@@ -236,6 +236,8 @@ class GateActivity:ComponentActivity(){
  override fun onCreate(savedInstanceState:Bundle?){
   super.onCreate(savedInstanceState);window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
   pkg=intent.getStringExtra("pkg").orEmpty()
+  val token=intent.getLongExtra("requestToken",-1L)
+  if(token>=0L&&!ForegroundMonitor.isCurrentRequest(pkg,token)){finish();return}
   if(!Vault.hasPin(this)||pkg !in Vault.selected(this)||!Vault.eligible(this,pkg)){finish();return}
   window.addFlags(WindowManager.LayoutParams.FLAG_BLUR_BEHIND or WindowManager.LayoutParams.FLAG_DIM_BEHIND)
   window.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(android.graphics.Color.TRANSPARENT))
@@ -248,6 +250,7 @@ class GateActivity:ComponentActivity(){
  override fun onStop(){
   if(blurRegistered){try{getSystemService(WindowManager::class.java).removeCrossWindowBlurEnabledListener(blurListener)}catch(_:Exception){};blurRegistered=false}
   visible=false;super.onStop()
+  if(!passed&&!waiting&&!isFinishing)finish()
  }
  override fun onResume(){super.onResume();visible=true;ForegroundMonitor.gateShown(pkg)}
  override fun onPause(){scanning=false;super.onPause()}
@@ -300,7 +303,7 @@ class GateActivity:ComponentActivity(){
    enrolled=loaded;loadingTemplate=false
    if(loaded!=null&&androidx.core.content.ContextCompat.checkSelfPermission(this@GateActivity,android.Manifest.permission.CAMERA)==android.content.pm.PackageManager.PERMISSION_GRANTED){
     if(lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)){scanning=true;message="Front camera is checking your face."}
-   }else if(loaded==null)message="Enroll your face in settings, or use PIN."
+   }else if(loaded==null)message="Enroll your face again for the new recognition model, or use PIN."
   }
   Column(Modifier.fillMaxWidth().padding(24.dp),verticalArrangement=Arrangement.spacedBy(14.dp)){
    Text("GlassFaceLock",color=ice,style=MaterialTheme.typography.titleMedium)

@@ -18,6 +18,7 @@ class ForegroundMonitor:AccessibilityService(){
   val status=state.asStateFlow()
   @Volatile private var live:ForegroundMonitor?=null
   fun gateShown(pkg:String){live?.acknowledge(pkg)}
+  fun isCurrentRequest(pkg:String,token:Long):Boolean=live?.let{it.requested==pkg&&it.requestedAt==token}==true
  }
  private val handler=Handler(Looper.getMainLooper())
  private var registered=false
@@ -78,6 +79,7 @@ class ForegroundMonitor:AccessibilityService(){
  private fun onConfirmedVisit(pkg:String){
   lastTarget=""
   Sessions.observe(pkg){Vault.interval(this,it)}
+  if(requested.isNotEmpty()&&requested!=pkg){requested="";acknowledged=false}
   if(pkg==packageName)return
   if(!Vault.enabled(this)){report("Connected · automatic gate is switched off");return}
   if(pkg !in Vault.selected(this))return
@@ -89,7 +91,7 @@ class ForegroundMonitor:AccessibilityService(){
   lastTarget=pkg;requested=pkg;requestedAt=SystemClock.elapsedRealtime();acknowledged=false
   report("Selected app detected · requesting gate")
   try{
-   startActivity(Intent(this,GateActivity::class.java).putExtra("pkg",pkg).putExtra("launch",true).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+   startActivity(Intent(this,GateActivity::class.java).putExtra("pkg",pkg).putExtra("launch",true).putExtra("requestToken",requestedAt).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK))
    val started=requestedAt
    handler.postDelayed({
     if(requestedAt==started&&!acknowledged&&requested==pkg){

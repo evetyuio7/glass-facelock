@@ -4,3 +4,7 @@
 /build/
 /app/build/
 *.iml
+
+/app/src/main/assets/sface.onnx
+/app/src/main/assets/sface.onnx.tmp
+/app/src/main/assets/SFace-LICENSE.txt

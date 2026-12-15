@@ -48,7 +48,7 @@ import kotlinx.coroutines.delay
 /** Local experimental appearance template. Not a trained identity-recognition model. */
 object FaceStore {
  private const val ALIAS="glassgate_face_template_v1"
- private const val VERSION=3
+ private const val VERSION=4
  private fun prefs(c:Context)=c.getSharedPreferences("face_template",Context.MODE_PRIVATE)
  private fun key():SecretKey{
   val ks=KeyStore.getInstance("AndroidKeyStore").apply{load(null)}
@@ -69,68 +69,13 @@ object FaceStore {
  }
  @Synchronized fun load(c:Context):List<FaceSample>?=try{
   val p=prefs(c);val raw=p.getString("data",null);val iv=p.getString("iv",null);val version=p.getInt("version",0)
-  if(raw==null||iv==null||version !in 2..VERSION)null else {
+  if(raw==null||iv==null||version!=VERSION)null else {
    val cipher=Cipher.getInstance("AES/GCM/NoPadding");cipher.init(Cipher.DECRYPT_MODE,key(),GCMParameterSpec(128,Base64.decode(iv,Base64.NO_WRAP)))
    val bytes=cipher.doFinal(Base64.decode(raw,Base64.NO_WRAP))
    try{FaceSamples.decode(bytes,version)}finally{bytes.fill(0)}
   }
  }catch(_:Exception){null}
  @Synchronized fun clear(c:Context){prefs(c).edit().clear().commit();try{KeyStore.getInstance("AndroidKeyStore").apply{load(null);deleteEntry(ALIAS)}}catch(_:Exception){}}
-}
-/** Read only the small aligned region from the Y plane; no full-frame bitmap. */
-class LumaFrame(private val image:ImageProxy){
- private val rotation=image.imageInfo.rotationDegrees
- private val w=image.width;private val h=image.height
- val width=if(rotation==90||rotation==270)h else w
- val height=if(rotation==90||rotation==270)w else h
- private val plane=image.planes[0];private val buffer=plane.buffer.duplicate()
- private val start=buffer.position()
- fun sample(x:Int,y:Int):Float{
-  val rx=when(rotation){90->y;180->w-1-x;270->w-1-y;else->x}
-  val ry=when(rotation){90->h-1-x;180->h-1-y;270->x;else->y}
-  return (buffer.get(start+ry*plane.rowStride+rx*plane.pixelStride).toInt() and 255).toFloat()
- }
-}
-object FaceMath {
- data class Descriptor(val values:FloatArray,val light:Float)
- fun descriptor(frame:LumaFrame,face:Face):Descriptor?{
-  val r=face.boundingBox
-  if(r.width()<100||r.height()<100||r.left<0||r.top<0||r.right>frame.width||r.bottom>frame.height)return null
-  val e1=face.getLandmark(FaceLandmark.LEFT_EYE)?.position?:return null
-  val e2=face.getLandmark(FaceLandmark.RIGHT_EYE)?.position?:return null
-  val left=if(e1.x<e2.x)e1 else e2;val right=if(e1.x<e2.x)e2 else e1
-  val dx=right.x-left.x;val dy=right.y-left.y;val dist=sqrt(dx*dx+dy*dy)
-  if(dist<32f||dist>r.width()*.85f)return null
-  val ux=dx/dist;val uy=dy/dist;val cx=(left.x+right.x)/2;val cy=(left.y+right.y)/2
-  val a=FloatArray(576)
-  // Eye-aligned sampling reduces changes due to position, scale and small rotations.
-  for(y in 0..23)for(x in 0..23){
-   val xx=((x+.5f)/24f*1.95f-.975f)*dist
-   val yy=((y+.5f)/24f*2.15f-.65f)*dist
-   val px=cx+ux*xx-uy*yy;val py=cy+uy*xx+ux*yy
-   if(px<0||py<0||px>=frame.width-1||py>=frame.height-1)return null
-   val ix=px.toInt();val iy=py.toInt();val fx=px-ix;val fy=py-iy
-   fun luma(xx:Int,yy:Int)=frame.sample(xx,yy)
-   a[y*24+x]=(luma(ix,iy)*(1-fx)+luma(ix+1,iy)*fx)*(1-fy)+(luma(ix,iy+1)*(1-fx)+luma(ix+1,iy+1)*fx)*fy
-  }
-  val mean=a.average().toFloat();if(mean<38f||mean>225f)return null
-  var variance=0f;for(v in a)variance+=(v-mean)*(v-mean)
-  if(variance/a.size<80f)return null
-  // Same local mean as v1.4, computed with a summed-area table.
-  val integral=FloatArray(25*25)
-  for(y in 0..23){var row=0f;for(x in 0..23){row+=a[y*24+x];integral[(y+1)*25+x+1]=integral[y*25+x+1]+row}}
-  val out=FloatArray(a.size)
-  for(y in 0..23)for(x in 0..23){
-   val x0=max(0,x-2);val x1=min(24,x+3);val y0=max(0,y-2);val y1=min(24,y+3)
-   val sum=integral[y1*25+x1]-integral[y0*25+x1]-integral[y1*25+x0]+integral[y0*25+x0]
-   val n=(x1-x0)*(y1-y0);val k=y*24+x
-   out[k]=.75f*(a[k]-mean)+.25f*(a[k]-sum/n)
-  }
-  val norm=sqrt(out.sumOf{(it*it).toDouble()}.toFloat());if(norm<1f)return null
-  for(i in out.indices)out[i]/=norm
-  return Descriptor(out,mean)
- }
- fun similarity(a:FloatArray,b:FloatArray):Float{if(a.size!=b.size)return -1f;var n=0f;for(i in a.indices)n+=a[i]*b[i];return n}
 }
 class EnrollmentActivity:ComponentActivity(){
  companion object{
@@ -165,7 +110,7 @@ class EnrollmentActivity:ComponentActivity(){
   val active=group
   Column(Modifier.fillMaxWidth().padding(20.dp).verticalScroll(rememberScrollState()),verticalArrangement=Arrangement.spacedBy(10.dp)){
    Text("Face enrollment",style=MaterialTheme.typography.headlineSmall)
-   Text("Experimental local face matching. Enroll only your own face. No photos saved; use PIN for privacy.")
+   Text("SFace model · Enroll only your own face. Older grayscale samples need fresh enrollment. No photos saved; use PIN for privacy.")
    if(old==null){LinearProgressIndicator(Modifier.fillMaxWidth());Text("Loading face profile…")}
    else if(saving){LinearProgressIndicator(Modifier.fillMaxWidth());Text("Saving encrypted samples…")}
    else if(active!=null){
@@ -296,7 +241,7 @@ private object ScanWorker{
    try{
     val media=image.image
     if(media==null){image.close();return@setAnalyzer}
-    val frame=LumaFrame(image)
+    val frame=ColorFrame(image)
     if(firstFrame==0L){firstFrame=SystemClock.elapsedRealtime();ui("Look straight at the camera")}
     frames++
     val activeDetector=if(useAccurate&&!enroll)accurate?:fast else fast
@@ -325,7 +270,7 @@ private object ScanWorker{
         return@addOnCompleteListener
        }
        if(l<.65f||r<.65f){good=0;return@addOnCompleteListener}
-       val d=try{FaceMath.descriptor(frame,face)}catch(_:Exception){null}
+       val d=try{SFaceEngine.describe(context.applicationContext,frame,face)}catch(_:Exception){null}
        if(d==null){good=0;unusable++;improveDetector();ui("Move a little closer into even lighting");return@addOnCompleteListener}
        if(enroll){
         if(now-lastSample>850&&l>.7f&&r>.7f){
@@ -338,8 +283,8 @@ private object ScanWorker{
         }
        }else{
         val candidates=FaceSamples.candidates(templates,face.headEulerAngleY,d.light)
-        val scores=candidates.map{FaceMath.similarity(it.values,d.values)}.sortedDescending()
-        if(scores.size>=2&&scores[0]>=.86f&&scores[1]>=.80f){
+        val scores=candidates.map{SFaceEngine.similarity(it.values,d.values)}.sortedDescending()
+        if(scores.size>=2&&scores[0]>=.60f&&scores[1]>=.55f){
          unusable=0;good++;ui("Checking local face template…")
          if(good>=3&&completed.compareAndSet(false,true)){
           report("Face match")

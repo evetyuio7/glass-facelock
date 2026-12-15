@@ -19,7 +19,12 @@ jobs:
       if [[ ! -f "$sdk_root/platforms/android-35/android.jar" || ! -x "$sdk_root/build-tools/35.0.0/aapt2" ]]; then
         "$sdk_root/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$sdk_root" "platforms;android-35" "build-tools;35.0.0"
       fi
+   - name: Fetch verified SFace model
+     run: bash scripts/fetch-model.sh
    - run: ./gradlew assembleDebug testDebugUnitTest --no-daemon --stacktrace
+   - name: Verify packaged model
+     run: |
+      unzip -p app/build/outputs/apk/debug/app-debug.apk assets/sface.onnx | sha256sum | grep -q '^2b0e941e6f16cc048c20aee0c8e31f569118f65d702914540f7bfdc14048d78a '
    - uses: actions/upload-artifact@v4
      with:
       name: GlassFaceLock-APK
