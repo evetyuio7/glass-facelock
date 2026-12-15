@@ -1,0 +1,7 @@
+<resources>
+ <string name="monitor_description">Optional convenience gate for chosen personal apps. Reads foreground package names only. No screen content, gestures or system controls. Disable at any time in Android accessibility settings.</string>
+ <style name="AppTheme" parent="android:style/Theme.Material.NoActionBar">
+ <item name="android:windowBackground">#111A28</item><item name="android:statusBarColor">#111A28</item><item name="android:navigationBarColor">#111A28</item>
+ <item name="android:windowLightStatusBar">false</item>
+ </style>
+</resources>
