@@ -40,6 +40,8 @@ object Vault {
   val s=selected(c).toMutableSet();if(v)s.add(pkg)else s.remove(pkg)
   prefs(c).edit().putStringSet("selected",s).apply();Sessions.clear()
  }
+ fun interval(c:Context,pkg:String)=prefs(c).getInt("interval:"+pkg,30).coerceIn(0,600)
+ fun interval(c:Context,pkg:String,seconds:Int){prefs(c).edit().putInt("interval:"+pkg,seconds.coerceIn(0,600)).apply();Sessions.clear()}
  fun enabled(c:Context)=prefs(c).getBoolean("enabled",false)
  fun enable(c:Context,v:Boolean){prefs(c).edit().putBoolean("enabled",v&&hasPin(c)).apply();Sessions.clear()}
  fun eligible(c:Context,pkg:String):Boolean{
@@ -66,6 +68,6 @@ object Sessions{
   if(expiry!=null&&SystemClock.elapsedRealtime()>=expiry){unlocked.remove(pkg);return false}
   unlocked[pkg]=null;return true
  }
- @Synchronized fun leave(pkg:String){if(unlocked.containsKey(pkg)&&unlocked[pkg]==null)unlocked[pkg]=SystemClock.elapsedRealtime()+30_000}
+ @Synchronized fun leave(pkg:String,seconds:Int){if(unlocked.containsKey(pkg)&&unlocked[pkg]==null)unlocked[pkg]=SystemClock.elapsedRealtime()+seconds*1000L}
  @Synchronized fun clear(){unlocked.clear()}
 }

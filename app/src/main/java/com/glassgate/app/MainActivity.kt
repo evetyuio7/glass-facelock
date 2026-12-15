@@ -38,16 +38,16 @@ import kotlinx.coroutines.delay
 private val ink=Color(0xFF111A28)
 private val ice=Color(0xFFB2DFFF)
 private val scheme=darkColorScheme(primary=ice,onPrimary=ink,background=ink,surface=Color(0xFF202D43),onSurface=Color.White)
-@Composable private fun GlassTheme(content:@Composable ()->Unit){
+@Composable internal fun GlassTheme(content:@Composable ()->Unit){
  MaterialTheme(colorScheme=scheme){
   Box(Modifier.fillMaxSize().background(Brush.radialGradient(listOf(Color(0xFF394B72),ink),radius=1100f)),contentAlignment=Alignment.Center){content()}
  }
 }
-@Composable private fun GlassCard(content:@Composable ColumnScope.()->Unit){
+@Composable internal fun GlassCard(content:@Composable ColumnScope.()->Unit){
  val shape=RoundedCornerShape(28.dp)
  Column(Modifier.fillMaxWidth().background(Brush.verticalGradient(listOf(Color(0x35C0DEFF),Color(0x101D3350))),shape).border(1.dp,Color(0x55D1E9FF),shape).padding(20.dp),verticalArrangement=Arrangement.spacedBy(12.dp),content=content)
 }
-@Composable private fun PinField(label:String,value:String,change:(String)->Unit){
+@Composable internal fun PinField(label:String,value:String,change:(String)->Unit){
  OutlinedTextField(value,{change(it.filter{c->c in '0'..'9'}.take(12))},label={Text(label)},singleLine=true,visualTransformation=PasswordVisualTransformation(),keyboardOptions=KeyboardOptions(keyboardType=KeyboardType.NumberPassword),modifier=Modifier.fillMaxWidth())
 }
 class MainActivity:ComponentActivity(){
@@ -63,6 +63,7 @@ class MainActivity:ComponentActivity(){
   var editing by remember{mutableStateOf(false)}
   var old by remember{mutableStateOf("")};var pin by remember{mutableStateOf("")};var again by remember{mutableStateOf("")}
   var status by remember{mutableStateOf("")};var busy by remember{mutableStateOf(false)}
+  var facePin by remember{mutableStateOf("")}
   val scope=rememberCoroutineScope()
   LaunchedEffect(Unit){apps=withContext(Dispatchers.IO){Vault.apps(this@MainActivity)}}
   LazyColumn(Modifier.fillMaxSize().padding(horizontal=18.dp),contentPadding=PaddingValues(vertical=24.dp),verticalArrangement=Arrangement.spacedBy(12.dp)){
@@ -70,7 +71,7 @@ class MainActivity:ComponentActivity(){
    item{
     GlassCard{
      Text("Authentication",fontWeight=FontWeight.Bold)
-     Text("Android verifies enrolled biometrics. Face unlock works only if your device exposes it to apps. No camera images are collected.")
+     Text("Experimental camera face matching is separate from Android biometrics. It is only a convenience check and can accept the wrong person or a photograph. Use PIN for privacy.")
      if(!hasPin||editing){
       if(hasPin)PinField("Current PIN",old,{old=it})
       PinField("New PIN (6–12 digits)",pin,{pin=it});PinField("Confirm PIN",again,{again=it})
@@ -84,6 +85,19 @@ class MainActivity:ComponentActivity(){
       if(editing)TextButton(onClick={editing=false;old="";pin="";again=""}){Text("Cancel")}
      }else Button(onClick={editing=true}){Text("Change PIN")}
      OutlinedButton(onClick={try{startActivity(Intent(Settings.ACTION_BIOMETRIC_ENROLL))}catch(_:Exception){status="Open Android security settings to manage biometrics."}}){Text("Manage Android biometrics")}
+     if(hasPin){
+      PinField("PIN to enroll or remove face",facePin,{facePin=it})
+      Button(enabled=!busy&&Vault.validPin(facePin),onClick={
+       busy=true;val attempt=facePin;facePin=""
+       scope.launch{val ok=withContext(Dispatchers.Default){Vault.verify(this@MainActivity,attempt)};busy=false
+        if(ok){EnrollmentActivity.authorize();startActivity(Intent(this@MainActivity,EnrollmentActivity::class.java))}else status="PIN not accepted"}
+      }){Text("Enroll / replace camera face")}
+      TextButton(enabled=!busy&&Vault.validPin(facePin),onClick={
+       busy=true;val attempt=facePin;facePin=""
+       scope.launch{val ok=withContext(Dispatchers.Default){Vault.verify(this@MainActivity,attempt)};busy=false
+        if(ok){FaceStore.clear(this@MainActivity);Sessions.clear();status="Face template removed"}else status="PIN not accepted"}
+      }){Text("Remove face template")}
+     }
      if(status.isNotEmpty())Text(status,color=ice)
     }
    }
@@ -103,10 +117,17 @@ class MainActivity:ComponentActivity(){
       Column(Modifier.weight(1f)){Text(a.label,fontWeight=FontWeight.Medium);Text(a.pkg,style=MaterialTheme.typography.bodySmall)}
       Switch(a.pkg in selected,{Vault.select(this@MainActivity,a.pkg,it);selected=Vault.selected(this@MainActivity)},enabled=hasPin)
      }
+     if(a.pkg in selected){
+      var seconds by remember(a.pkg){mutableIntStateOf(Vault.interval(this@MainActivity,a.pkg))}
+      Text("Re-lock after leaving: "+if(seconds==0)"Immediately" else "$seconds seconds")
+      Row(horizontalArrangement=Arrangement.spacedBy(6.dp)){
+       listOf(0,15,30,60,300).forEach{n->FilterChip(selected=seconds==n,onClick={seconds=n;Vault.interval(this@MainActivity,a.pkg,n)},label={Text(if(n==0)"0s" else if(n==300)"5m" else "${n}s")})}
+      }
+     }
      TextButton(enabled=hasPin&&a.pkg in selected,onClick={startActivity(Intent(this@MainActivity,GateActivity::class.java).putExtra("pkg",a.pkg).putExtra("launch",true))}){Text("Open with GlassFaceLock")}
     }
    }
-   item{Text("Convenience only. Android remains in control. No internet, camera, overlay, notification or storage permission.",style=MaterialTheme.typography.bodySmall)}
+   item{Text("Convenience only. Android remains in control. Camera permission is optional and used only on visible enrollment or gate screens. No internet, overlay, notification or storage permission.",style=MaterialTheme.typography.bodySmall)}
   }
  }
 }
@@ -118,6 +139,8 @@ class GateActivity:ComponentActivity(){
  private var message by mutableStateOf("Choose biometric unlock or your PIN.")
  private var failures by mutableIntStateOf(0)
  private var success by mutableStateOf(false)
+ private var scanning by mutableStateOf(false)
+ private var cameraAttempts by mutableIntStateOf(0)
  override fun onCreate(savedInstanceState:Bundle?){
   super.onCreate(savedInstanceState);window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
   pkg=intent.getStringExtra("pkg").orEmpty();launchAfter=intent.getBooleanExtra("launch",false)
@@ -125,7 +148,7 @@ class GateActivity:ComponentActivity(){
   setContent{GlassTheme{Gate()}}
  }
  override fun onResume(){super.onResume();visible=true}
- override fun onPause(){visible=false;super.onPause()}
+ override fun onPause(){visible=false;scanning=false;super.onPause()}
  override fun onDestroy(){signal?.cancel();visible=false;super.onDestroy()}
  private fun authenticate(){
   if(waiting||passed||failures>=3)return
@@ -144,6 +167,7 @@ class GateActivity:ComponentActivity(){
   }catch(_:Exception){waiting=false;message="Biometric unavailable. Use PIN."}
  }
  private fun accept(){
+  scanning=false
   if(passed||isFinishing||getSystemService(KeyguardManager::class.java).isKeyguardLocked)return
   passed=true;success=true;message="Unlocked";Sessions.grant(pkg)
  }
@@ -157,18 +181,29 @@ class GateActivity:ComponentActivity(){
   val scope=rememberCoroutineScope()
   val label=remember(pkg){try{packageManager.getApplicationLabel(packageManager.getApplicationInfo(pkg,0)).toString()}catch(_:Exception){"Selected app"}}
   LaunchedEffect(Unit){while(true){seconds=Vault.waitSeconds(this@GateActivity);delay(1000)}}
-  LaunchedEffect(success){if(success){delay(280);complete()}}
+  LaunchedEffect(success){if(success){delay(320);complete()}}
+  val enrolled=remember{FaceStore.load(this@GateActivity)}
+  LaunchedEffect(Unit){if(enrolled!=null&&androidx.core.content.ContextCompat.checkSelfPermission(this@GateActivity,android.Manifest.permission.CAMERA)==android.content.pm.PackageManager.PERMISSION_GRANTED)scanning=true}
   Column(Modifier.fillMaxWidth().padding(24.dp),verticalArrangement=Arrangement.spacedBy(14.dp)){
    Text("GlassFaceLock",color=ice,style=MaterialTheme.typography.titleMedium)
    GlassCard{
-    ScanGlyph(waiting,success)
+    ScanGlyph(waiting||scanning,success)
     Text(if(success)"Unlocked" else "Unlock $label",style=MaterialTheme.typography.headlineSmall,fontWeight=FontWeight.Bold)
     Text(message)
     if(!success){
-     Button(enabled=!waiting&&!busy&&failures<3,onClick={authenticate()},modifier=Modifier.fillMaxWidth()){Text(if(waiting)"Authenticating…" else "Use Android biometric")}
+     if(scanning&&enrolled!=null){
+      FaceScanner(enroll=false,templates=enrolled,onDone={
+       scanning=false;accept()
+      },onError={reason->
+       scanning=false;cameraAttempts++;message=reason
+      },onCancel={scanning=false;message="Enter PIN or retry camera."})
+     }else if(enrolled!=null&&cameraAttempts<3){
+      OutlinedButton(onClick={scanning=true},modifier=Modifier.fillMaxWidth()){Text("Scan face (experimental)")}
+     }
+     Button(enabled=!scanning&&!waiting&&!busy&&failures<3,onClick={authenticate()},modifier=Modifier.fillMaxWidth()){Text(if(waiting)"Authenticating…" else "Use Android biometric")}
      PinField("PIN",pin,{pin=it})
      if(seconds>0)Text("Try PIN again in $seconds seconds")
-     Button(enabled=!waiting&&!busy&&seconds==0L&&Vault.validPin(pin),onClick={
+     Button(enabled=!scanning&&!waiting&&!busy&&seconds==0L&&Vault.validPin(pin),onClick={
       busy=true;val attempt=pin
       scope.launch{
        val ok=withContext(Dispatchers.Default){Vault.verify(this@GateActivity,attempt)}
@@ -181,7 +216,7 @@ class GateActivity:ComponentActivity(){
   }
  }
 }
-@Composable private fun ScanGlyph(active:Boolean,done:Boolean){
+@Composable internal fun ScanGlyph(active:Boolean,done:Boolean){
  val transition=rememberInfiniteTransition(label="scan")
  val pulse by transition.animateFloat(initialValue=0f,targetValue=1f,animationSpec=infiniteRepeatable(tween(900),RepeatMode.Reverse),label="pulse")
  val morph by animateFloatAsState(if(done)1f else 0f,tween(250),label="success")
