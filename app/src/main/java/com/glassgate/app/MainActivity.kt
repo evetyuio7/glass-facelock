@@ -156,7 +156,8 @@ class MainActivity:ComponentActivity(){
        busy=true;val attempt=facePin;facePin=""
        scope.launch{val ok=withContext(Dispatchers.Default){Vault.verify(this@MainActivity,attempt)};busy=false
         if(ok){EnrollmentActivity.authorize();startActivity(Intent(this@MainActivity,EnrollmentActivity::class.java))}else status="PIN not accepted"}
-      }){Text("Enroll / replace camera face")}
+      }){Text("Manage face samples")}
+      Text("Add up to six capture conditions · 30 local samples.",style=MaterialTheme.typography.bodySmall)
       TextButton(enabled=!busy&&Vault.validPin(facePin),onClick={
        busy=true;val attempt=facePin;facePin=""
        scope.launch{val ok=withContext(Dispatchers.Default){Vault.verify(this@MainActivity,attempt)};busy=false
@@ -292,10 +293,10 @@ class GateActivity:ComponentActivity(){
   val label=remember(pkg){try{packageManager.getApplicationLabel(packageManager.getApplicationInfo(pkg,0)).toString()}catch(_:Exception){"Selected app"}}
   LaunchedEffect(Unit){while(true){seconds=Vault.waitSeconds(this@GateActivity);delay(1000)}}
   LaunchedEffect(success){if(success){delay(180);complete()}}
-  var enrolled by remember{mutableStateOf<List<FloatArray>?>(null)}
+  var enrolled by remember{mutableStateOf<List<FaceSample>?>(null)}
   var loadingTemplate by remember{mutableStateOf(true)}
   LaunchedEffect(Unit){
-   val loaded=withContext(Dispatchers.IO){FaceStore.load(this@GateActivity)}
+   val loaded=withContext(Dispatchers.IO){FaceStore.load(this@GateActivity)?.takeIf{it.size>=2}}
    enrolled=loaded;loadingTemplate=false
    if(loaded!=null&&androidx.core.content.ContextCompat.checkSelfPermission(this@GateActivity,android.Manifest.permission.CAMERA)==android.content.pm.PackageManager.PERMISSION_GRANTED){
     if(lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)){scanning=true;message="Front camera is checking your face."}

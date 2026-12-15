@@ -16,6 +16,11 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.core.*
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.launch
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
@@ -43,9 +48,7 @@ import kotlinx.coroutines.delay
 /** Local experimental appearance template. Not a trained identity-recognition model. */
 object FaceStore {
  private const val ALIAS="glassgate_face_template_v1"
- private const val LENGTH=24*24
- private const val SAMPLES=5
- private const val VERSION=2
+ private const val VERSION=3
  private fun prefs(c:Context)=c.getSharedPreferences("face_template",Context.MODE_PRIVATE)
  private fun key():SecretKey{
   val ks=KeyStore.getInstance("AndroidKeyStore").apply{load(null)}
@@ -55,26 +58,24 @@ object FaceStore {
     .setBlockModes(KeyProperties.BLOCK_MODE_GCM).setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE).build());generateKey()
   }
  }
- fun save(c:Context,templates:List<FloatArray>){
-  require(templates.size==SAMPLES&&templates.all{it.size==LENGTH&&it.all(Float::isFinite)})
-  val data=ByteBuffer.allocate(templates.size*LENGTH*4)
-  templates.forEach{a->a.forEach{data.putFloat(it)}}
-  val cipher=Cipher.getInstance("AES/GCM/NoPadding");cipher.init(Cipher.ENCRYPT_MODE,key())
-  val encrypted=cipher.doFinal(data.array())
-  check(prefs(c).edit().putString("iv",Base64.encodeToString(cipher.iv,Base64.NO_WRAP)).putString("data",Base64.encodeToString(encrypted,Base64.NO_WRAP)).putInt("version",VERSION).commit())
-  data.array().fill(0);Sessions.clear()
+ @Synchronized fun save(c:Context,samples:List<FaceSample>){
+  val data=FaceSamples.encode(samples)
+  try{
+   val cipher=Cipher.getInstance("AES/GCM/NoPadding");cipher.init(Cipher.ENCRYPT_MODE,key())
+   val encrypted=cipher.doFinal(data)
+   check(prefs(c).edit().putString("iv",Base64.encodeToString(cipher.iv,Base64.NO_WRAP)).putString("data",Base64.encodeToString(encrypted,Base64.NO_WRAP)).putInt("version",VERSION).commit())
+   Sessions.clear()
+  }finally{data.fill(0)}
  }
- fun load(c:Context):List<FloatArray>?=try{
-  val p=prefs(c);val raw=p.getString("data",null);val iv=p.getString("iv",null)
-  if(raw==null||iv==null||p.getInt("version",0)!=VERSION)null else {
+ @Synchronized fun load(c:Context):List<FaceSample>?=try{
+  val p=prefs(c);val raw=p.getString("data",null);val iv=p.getString("iv",null);val version=p.getInt("version",0)
+  if(raw==null||iv==null||version !in 2..VERSION)null else {
    val cipher=Cipher.getInstance("AES/GCM/NoPadding");cipher.init(Cipher.DECRYPT_MODE,key(),GCMParameterSpec(128,Base64.decode(iv,Base64.NO_WRAP)))
    val bytes=cipher.doFinal(Base64.decode(raw,Base64.NO_WRAP))
-   require(bytes.size==SAMPLES*LENGTH*4)
-   val buffer=ByteBuffer.wrap(bytes);val out=List(SAMPLES){FloatArray(LENGTH){buffer.getFloat()}};bytes.fill(0)
-   require(out.all{a->a.all(Float::isFinite)});out
+   try{FaceSamples.decode(bytes,version)}finally{bytes.fill(0)}
   }
  }catch(_:Exception){null}
- fun clear(c:Context){prefs(c).edit().clear().commit();try{KeyStore.getInstance("AndroidKeyStore").apply{load(null);deleteEntry(ALIAS)}}catch(_:Exception){}}
+ @Synchronized fun clear(c:Context){prefs(c).edit().clear().commit();try{KeyStore.getInstance("AndroidKeyStore").apply{load(null);deleteEntry(ALIAS)}}catch(_:Exception){}}
 }
 /** Read only the small aligned region from the Y plane; no full-frame bitmap. */
 class LumaFrame(private val image:ImageProxy){
@@ -91,7 +92,8 @@ class LumaFrame(private val image:ImageProxy){
  }
 }
 object FaceMath {
- fun descriptor(frame:LumaFrame,face:Face):FloatArray?{
+ data class Descriptor(val values:FloatArray,val light:Float)
+ fun descriptor(frame:LumaFrame,face:Face):Descriptor?{
   val r=face.boundingBox
   if(r.width()<100||r.height()<100||r.left<0||r.top<0||r.right>frame.width||r.bottom>frame.height)return null
   val e1=face.getLandmark(FaceLandmark.LEFT_EYE)?.position?:return null
@@ -126,7 +128,7 @@ object FaceMath {
   }
   val norm=sqrt(out.sumOf{(it*it).toDouble()}.toFloat());if(norm<1f)return null
   for(i in out.indices)out[i]/=norm
-  return out
+  return Descriptor(out,mean)
  }
  fun similarity(a:FloatArray,b:FloatArray):Float{if(a.size!=b.size)return -1f;var n=0f;for(i in a.indices)n+=a[i]*b[i];return n}
 }
@@ -139,19 +141,83 @@ class EnrollmentActivity:ComponentActivity(){
  override fun onCreate(savedInstanceState:Bundle?){
   super.onCreate(savedInstanceState);window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
   if(!consume()){finish();return}
-  setContent{GlassTheme{
-   var saved by remember{mutableStateOf(false)};var error by remember{mutableStateOf("")}
-   Column(Modifier.fillMaxWidth().padding(20.dp),verticalArrangement=Arrangement.spacedBy(10.dp)){
-    Text("Enroll experimental face",style=MaterialTheme.typography.headlineSmall)
-    ScanGlyph(!saved&&error.isEmpty(),saved)
-    Text("This is a basic local appearance match, not secure facial recognition. Lighting and lookalikes can cause mistakes. Never rely on it for sensitive apps.")
-    if(saved){Text("Template saved");Button(onClick={finish()}){Text("Done")}}
-    else if(error.isNotEmpty()){Text(error);Button(onClick={finish()}){Text("Close")}}
-    else FaceScanner(true,emptyList(),onDone={samples->
-     try{FaceStore.save(this@EnrollmentActivity,samples);saved=true}catch(_:Exception){error="Could not save the encrypted template."}
-    },onError={error=it},onCancel={finish()})
+  setContent{GlassTheme{ManageSamples()}}
+ }
+ @Composable private fun ManageSamples(){
+  var samples by remember{mutableStateOf<List<FaceSample>?>(null)}
+  var group by remember{mutableStateOf<CaptureGroup?>(null)}
+  var replace by remember{mutableStateOf(false)}
+  var error by remember{mutableStateOf("")}
+  var saving by remember{mutableStateOf(false)}
+  var expanded by remember{mutableStateOf<CaptureGroup?>(null)}
+  var pendingDelete by remember{mutableStateOf<Int?>(null)}
+  val scope=rememberCoroutineScope()
+  LaunchedEffect(Unit){samples=withContext(Dispatchers.IO){FaceStore.load(this@EnrollmentActivity)}?:emptyList()}
+  fun persist(next:List<FaceSample>){
+   saving=true;error=""
+   scope.launch{
+    val ok=withContext(Dispatchers.IO){try{FaceStore.save(this@EnrollmentActivity,next);true}catch(_:Exception){false}}
+    saving=false
+    if(ok){samples=next;group=null;pendingDelete=null}else{error="Could not save samples. Your previous profile was retained.";group=null;pendingDelete=null}
    }
-  }}
+  }
+  val old=samples
+  val active=group
+  Column(Modifier.fillMaxWidth().padding(20.dp).verticalScroll(rememberScrollState()),verticalArrangement=Arrangement.spacedBy(10.dp)){
+   Text("Face enrollment",style=MaterialTheme.typography.headlineSmall)
+   Text("Experimental local face matching. Enroll only your own face. No photos saved; use PIN for privacy.")
+   if(old==null){LinearProgressIndicator(Modifier.fillMaxWidth());Text("Loading face profile…")}
+   else if(saving){LinearProgressIndicator(Modifier.fillMaxWidth());Text("Saving encrypted samples…")}
+   else if(active!=null){
+    val existing=old.count{it.group==active}
+    val target=if(replace)FaceSamples.PER_GROUP else FaceSamples.PER_GROUP-existing
+    GlassCard{
+     Text(active.title,style=MaterialTheme.typography.titleLarge)
+     Text(active.instruction)
+     if(active==CaptureGroup.DIM||active==CaptureGroup.BRIGHT)Text("Lighting labels are chosen by you; camera exposure may compensate for room brightness.",style=MaterialTheme.typography.bodySmall)
+     ScanGlyph(true,false)
+     key(active,replace){
+      FaceScanner(enroll=true,templates=emptyList(),captureGroup=active,captureCount=target,onDone={new->
+       val next=if(replace)FaceSamples.replaceGroup(old,active,new) else FaceSamples.appendGroup(old,active,new)
+       persist(next)
+      },onError={error=it;group=null},onCancel={group=null})
+     }
+    }
+   }else{
+    GlassCard{
+     Text("${old.size} / ${FaceSamples.MAX} samples",style=MaterialTheme.typography.titleLarge)
+     LinearProgressIndicator(progress={old.size.toFloat()/FaceSamples.MAX},modifier=Modifier.fillMaxWidth())
+     Text("Add groups over time. A group replacement never deletes the other groups. At least two samples are needed for camera unlock.")
+    }
+    if(error.isNotBlank())Text(error,color=MaterialTheme.colorScheme.error)
+    CaptureGroup.entries.forEach{g->
+     val rows=old.withIndex().filter{it.value.group==g}
+     val n=rows.size
+     GlassCard{
+      Text(g.title,style=MaterialTheme.typography.titleMedium)
+      Text("$n / 5 samples · ${g.instruction}",style=MaterialTheme.typography.bodySmall)
+      Row(horizontalArrangement=Arrangement.spacedBy(8.dp)){
+       if(n<5)Button(onClick={error="";replace=false;group=g}){Text(if(n==0)"Enroll" else "Add samples")}
+       if(n>0)OutlinedButton(onClick={error="";replace=true;group=g}){Text("Replace group")}
+      }
+      if(n>0){
+       TextButton(onClick={expanded=if(expanded==g)null else g}){Text(if(expanded==g)"Hide samples" else "Manage samples")}
+       if(expanded==g)rows.forEachIndexed{i,row->
+        Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.SpaceBetween){
+         Text("Sample ${i+1}",modifier=Modifier.padding(top=12.dp))
+         TextButton(onClick={pendingDelete=row.index}){Text("Remove")}
+        }
+       }
+      }
+     }
+    }
+    Button(onClick={finish()},modifier=Modifier.fillMaxWidth()){Text("Done")}
+   }
+  }
+  val remove=pendingDelete
+  if(remove!=null&&old!=null&&!saving)AlertDialog(onDismissRequest={pendingDelete=null},title={Text("Remove this sample?")},
+   text={Text("The other face samples will be kept.")},confirmButton={TextButton(onClick={persist(old.filterIndexed{i,_->i!=remove})}){Text("Remove")}},
+   dismissButton={TextButton(onClick={pendingDelete=null}){Text("Cancel")}})
  }
 }
 data class ScanReport(val summary:String="No scan in this app session.")
@@ -165,7 +231,7 @@ private object ScanWorker{
  val executor=Executors.newSingleThreadExecutor()
 }
 @androidx.annotation.OptIn(androidx.camera.core.ExperimentalGetImage::class)
-@Composable internal fun FaceScanner(enroll:Boolean,templates:List<FloatArray>,onDone:(List<FloatArray>)->Unit,onError:(String)->Unit,onCancel:()->Unit){
+@Composable internal fun FaceScanner(enroll:Boolean,templates:List<FaceSample>,onDone:(List<FaceSample>)->Unit,onError:(String)->Unit,onCancel:()->Unit,captureGroup:CaptureGroup=CaptureGroup.FRONT,captureCount:Int=5){
  val context=LocalContext.current
  val activity=context as ComponentActivity
  var permission by remember{mutableStateOf(ContextCompat.checkSelfPermission(context,Manifest.permission.CAMERA)==PackageManager.PERMISSION_GRANTED)}
@@ -182,7 +248,7 @@ private object ScanWorker{
  }
  Text("Front camera · on-device",style=MaterialTheme.typography.labelMedium)
  Text(status,style=MaterialTheme.typography.bodyMedium)
- if(enroll)LinearProgressIndicator(progress={count/5f},modifier=Modifier.fillMaxWidth())
+ if(enroll)LinearProgressIndicator(progress={count.toFloat()/captureCount.coerceAtLeast(1)},modifier=Modifier.fillMaxWidth())
  TextButton(onClick=onCancel){Text(if(enroll)"Cancel" else "Use PIN instead")}
  DisposableEffect(activity){
   val executor=ScanWorker.executor
@@ -200,7 +266,7 @@ private object ScanWorker{
   val started=SystemClock.elapsedRealtime()
   var firstFrame=0L;var firstFace=0L;var frames=0;var unusable=0
   var lastSample=0L;var tracked:Int?=null;var openSeen=false;var closedSeen=false;var blinkAt=0L;var good=0
-  val samples=mutableListOf<FloatArray>()
+  val samples=mutableListOf<FaceSample>()
   fun resetBlink(){tracked=null;openSeen=false;closedSeen=false;blinkAt=0;good=0}
   fun report(reason:String){
    val now=SystemClock.elapsedRealtime()
@@ -244,6 +310,7 @@ private object ScanWorker{
        if(face==null||abs(face.headEulerAngleY)>18||abs(face.headEulerAngleZ)>18||abs(face.headEulerAngleX)>20){
         resetBlink();unusable++;improveDetector();ui("Look straight at the camera · one face");return@addOnCompleteListener
        }
+       if(enroll&&!FaceSamples.poseAllowed(captureGroup,face.headEulerAngleY)){ui("Adjust your head angle · "+captureGroup.instruction);return@addOnCompleteListener}
        if(tracked!=null&&face.trackingId!=tracked)resetBlink()
        tracked=face.trackingId
        val l=face.leftEyeOpenProbability;val r=face.rightEyeOpenProbability
@@ -262,15 +329,16 @@ private object ScanWorker{
        if(d==null){good=0;unusable++;improveDetector();ui("Move a little closer into even lighting");return@addOnCompleteListener}
        if(enroll){
         if(now-lastSample>850&&l>.7f&&r>.7f){
-         samples.add(d);lastSample=now;val n=samples.size
-         main.execute{if(!disposed.get()){count=n;status="Captured $n/5 · slightly vary your head position"}}
-         if(n==5&&completed.compareAndSet(false,true)){
+         samples.add(FaceSample(captureGroup,face.headEulerAngleY,d.light,d.values));lastSample=now;val n=samples.size
+         main.execute{if(!disposed.get()){count=n;status="Captured $n/$captureCount · hold the requested angle"}}
+         if(n==captureCount&&completed.compareAndSet(false,true)){
           val result=samples.toList();report("Enrollment samples captured")
           main.execute{if(!disposed.get())latestDone(result)}
          }
         }
        }else{
-        val scores=templates.map{FaceMath.similarity(it,d)}.sortedDescending()
+        val candidates=FaceSamples.candidates(templates,face.headEulerAngleY,d.light)
+        val scores=candidates.map{FaceMath.similarity(it.values,d.values)}.sortedDescending()
         if(scores.size>=2&&scores[0]>=.86f&&scores[1]>=.80f){
          unusable=0;good++;ui("Checking local face template…")
          if(good>=3&&completed.compareAndSet(false,true)){
