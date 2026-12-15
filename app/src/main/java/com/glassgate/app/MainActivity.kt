@@ -5,6 +5,11 @@ import android.hardware.biometrics.BiometricManager
 import android.hardware.biometrics.BiometricPrompt
 import android.os.Bundle
 import android.os.CancellationSignal
+import android.nfc.NfcAdapter
+import android.nfc.Tag
+import android.view.HapticFeedbackConstants
+import androidx.lifecycle.lifecycleScope
+import androidx.compose.ui.graphics.graphicsLayer
 import android.provider.Settings
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
@@ -74,12 +79,15 @@ private val scheme=darkColorScheme(primary=ice,onPrimary=ink,background=ink,surf
  OutlinedTextField(value,{change(it.filter{c->c in '0'..'9'}.take(12))},label={Text(label)},singleLine=true,visualTransformation=PasswordVisualTransformation(),keyboardOptions=KeyboardOptions(keyboardType=KeyboardType.NumberPassword),modifier=Modifier.fillMaxWidth())
 }
 class MainActivity:ComponentActivity(){
+ private var nfcRoute by mutableIntStateOf(0)
+ override fun onNewIntent(intent:Intent){super.onNewIntent(intent);setIntent(intent);if(intent.action==NfcAdapter.ACTION_NDEF_DISCOVERED)nfcRoute++}
  override fun onCreate(savedInstanceState:Bundle?){
   super.onCreate(savedInstanceState);window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
   // Initialize the camera provider only, without binding/opening a camera.
   if(androidx.core.content.ContextCompat.checkSelfPermission(this,android.Manifest.permission.CAMERA)==android.content.pm.PackageManager.PERMISSION_GRANTED){
    try{androidx.camera.lifecycle.ProcessCameraProvider.getInstance(applicationContext)}catch(_:Exception){}
   }
+  if(intent.action==NfcAdapter.ACTION_NDEF_DISCOVERED)nfcRoute++
   setContent{GlassTheme{Startup()}}
  }
  @Composable private fun Startup(){
@@ -111,6 +119,8 @@ class MainActivity:ComponentActivity(){
   val scope=rememberCoroutineScope()
   var tab by rememberSaveable{mutableStateOf(if(Vault.hasPin(this@MainActivity))0 else 1)}
   var query by rememberSaveable{mutableStateOf("")}
+  var keyPin by remember{mutableStateOf("")}
+  LaunchedEffect(nfcRoute){if(nfcRoute>0)tab=1}
   val monitor by ForegroundMonitor.status.collectAsState()
   val filtered=remember(apps,query,selected){apps.filter{it.label.contains(query.trim(),true)||it.pkg.contains(query.trim(),true)}.sortedWith(compareBy<AppEntry>{it.pkg !in selected}.thenBy{it.label.lowercase()})}
   val focus=LocalFocusManager.current
@@ -133,6 +143,19 @@ class MainActivity:ComponentActivity(){
     }
    }
    if(tab==1){
+   item{
+    GlassCard{
+     Text("NFC Key",style=MaterialTheme.typography.titleLarge)
+     Text("Tap a physical key or scan your face. Manage enrolled keys and unlock policies with your PIN.")
+     if(hasPin){
+      PinField("PIN for NFC settings",keyPin,{keyPin=it})
+      Button(enabled=!busy&&Vault.validPin(keyPin),onClick={busy=true;val attempt=keyPin;keyPin="";scope.launch{
+       val ok=withContext(Dispatchers.Default){Vault.verify(this@MainActivity,attempt)};busy=false
+       if(ok){NfcSettingsActivity.authorize();startActivity(Intent(this@MainActivity,NfcSettingsActivity::class.java))}else status="PIN not accepted"
+      }}){Text("Manage NFC keys")}
+     }else Text("Set up a PIN below first.")
+    }
+   }
    item{
     GlassCard{
      Text("Authentication",fontWeight=FontWeight.Bold)
@@ -224,6 +247,17 @@ class GateActivity:ComponentActivity(){
  private var scanning by mutableStateOf(false)
  private var cameraAttempts by mutableIntStateOf(0)
  private var glassBlur by mutableStateOf(false)
+ private lateinit var nfcReader:NfcReader
+ private var nfcMode by mutableStateOf(NfcPolicy.OFF)
+ private var nfcReady by mutableStateOf(false)
+ private var nfcSeen by mutableStateOf(false)
+ private var faceSeen by mutableStateOf(false)
+ private var nfcFails by mutableIntStateOf(0)
+ private var forcePin by mutableStateOf(false)
+ private var nfcBusy=false
+ private var nfcEpoch=0
+ private var nfcMessage by mutableStateOf("")
+ private var lastTap=0L
  private val blurListener=Consumer<Boolean>{available->applyBlur(available)}
  private var blurRegistered=false
  private fun applyBlur(available:Boolean){
@@ -239,6 +273,7 @@ class GateActivity:ComponentActivity(){
   val token=intent.getLongExtra("requestToken",-1L)
   if(token>=0L&&!ForegroundMonitor.isCurrentRequest(pkg,token)){finish();return}
   if(!Vault.hasPin(this)||pkg !in Vault.selected(this)||!Vault.eligible(this,pkg)){finish();return}
+  nfcReader=NfcReader(this);nfcMode=NfcKeys.mode(this)
   window.addFlags(WindowManager.LayoutParams.FLAG_BLUR_BEHIND or WindowManager.LayoutParams.FLAG_DIM_BEHIND)
   window.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(android.graphics.Color.TRANSPARENT))
   setContent{GlassTheme(translucent=glassBlur){Gate()}}
@@ -252,9 +287,45 @@ class GateActivity:ComponentActivity(){
   visible=false;super.onStop()
   if(!passed&&!waiting&&!isFinishing)finish()
  }
- override fun onResume(){super.onResume();visible=true;ForegroundMonitor.gateShown(pkg)}
- override fun onPause(){scanning=false;super.onPause()}
- override fun onDestroy(){signal?.cancel();visible=false;super.onDestroy()}
+ override fun onResume(){super.onResume();visible=true;ForegroundMonitor.gateShown(pkg);armNfc()}
+ override fun onPause(){nfcEpoch++;if(::nfcReader.isInitialized)nfcReader.stop();nfcBusy=false;scanning=false;super.onPause()}
+ override fun onDestroy(){if(::nfcReader.isInitialized)nfcReader.stop();signal?.cancel();visible=false;super.onDestroy()}
+ private fun armNfc(){
+  if(!::nfcReader.isInitialized||nfcMode==NfcPolicy.OFF||forcePin||passed||nfcSeen)return
+  nfcReady=nfcReader.start(::onKeyTag)
+  nfcMessage=if(nfcReady)"Tap an enrolled NFC key" else if(!nfcReader.available)"NFC hardware unavailable" else "NFC is off or unavailable"
+ }
+ private fun onKeyTag(tag:Tag){
+  if(passed||forcePin||nfcSeen||nfcBusy||!lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED))return
+  val now=android.os.SystemClock.elapsedRealtime();if(now-lastTap<700)return;lastTap=now
+  nfcBusy=true;val epoch=nfcEpoch
+  lifecycleScope.launch{
+   val result=withContext(Dispatchers.IO){NfcKeys.verify(this@GateActivity,tag)}
+   if(epoch!=nfcEpoch||passed||isFinishing)return@launch
+   nfcBusy=false
+   when(result){
+    NfcKeys.Result.MATCH->{
+     nfcSeen=true;nfcReader.stop();nfcReady=false;nfcMessage="NFC key accepted"
+     window.decorView.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
+     if(NfcDecision.ready(nfcMode,faceSeen,true))accept()
+     else if(nfcMode==NfcPolicy.NFC_AND_PIN){scanning=false;nfcMessage="Key accepted · enter PIN"}
+     else nfcMessage="Key accepted · complete face scan"
+    }
+    NfcKeys.Result.WRONG->{
+     nfcFails++;window.decorView.performHapticFeedback(HapticFeedbackConstants.REJECT)
+     nfcMessage="Unknown NFC key · $nfcFails/3"
+     if(nfcFails>=3){forcePin=true;scanning=false;nfcReader.stop();nfcReady=false;nfcMessage="Three unsuccessful tags · use PIN"}
+    }
+    NfcKeys.Result.RETRY->nfcMessage="Tag moved · hold it against the phone and retry"
+    NfcKeys.Result.ERROR->nfcMessage="Could not verify key · use PIN"
+   }
+  }
+ }
+ private fun faceMatched(){
+  scanning=false;if(passed||forcePin)return
+  faceSeen=true
+  if(NfcDecision.ready(nfcMode,true,nfcSeen))accept() else message="Face accepted · tap NFC key"
+ }
  private fun authenticate(){
   if(waiting||passed||failures>=3)return
   val bm=getSystemService(BiometricManager::class.java)
@@ -274,7 +345,7 @@ class GateActivity:ComponentActivity(){
  private fun accept(){
   scanning=false
   if(passed||isFinishing||!lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)||getSystemService(KeyguardManager::class.java).isKeyguardLocked)return
-  passed=true;success=true;message="Unlocked"
+  passed=true;success=true;message="Unlocked";nfcEpoch++;if(::nfcReader.isInitialized)nfcReader.stop();nfcReady=false;window.decorView.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
  }
  private fun complete(){
   if(!passed||isFinishing||getSystemService(KeyguardManager::class.java).isKeyguardLocked){finish();return}
@@ -301,28 +372,34 @@ class GateActivity:ComponentActivity(){
   LaunchedEffect(Unit){
    val loaded=withContext(Dispatchers.IO){FaceStore.load(this@GateActivity)?.takeIf{it.size>=2}}
    enrolled=loaded;loadingTemplate=false
-   if(loaded!=null&&androidx.core.content.ContextCompat.checkSelfPermission(this@GateActivity,android.Manifest.permission.CAMERA)==android.content.pm.PackageManager.PERMISSION_GRANTED){
+   if(!passed&&!forcePin&&NfcDecision.faceEnabled(nfcMode)&&loaded!=null&&androidx.core.content.ContextCompat.checkSelfPermission(this@GateActivity,android.Manifest.permission.CAMERA)==android.content.pm.PackageManager.PERMISSION_GRANTED){
     if(lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)){scanning=true;message="Front camera is checking your face."}
-   }else if(loaded==null)message="Enroll your face again for the new recognition model, or use PIN."
+   }else if(loaded==null&&NfcDecision.faceEnabled(nfcMode))message="Enroll your face again for the new recognition model, or use PIN."
   }
-  Column(Modifier.fillMaxWidth().padding(24.dp),verticalArrangement=Arrangement.spacedBy(14.dp)){
+  val shake=remember{Animatable(0f)}
+  LaunchedEffect(nfcFails){if(nfcFails>0){for(x in listOf(8f,-8f,5f,-5f,0f))shake.animateTo(x,tween(55))}}
+  Column(Modifier.fillMaxWidth().padding(24.dp).graphicsLayer{translationX=shake.value.dp.toPx()},verticalArrangement=Arrangement.spacedBy(14.dp)){
    Text("GlassFaceLock",color=ice,style=MaterialTheme.typography.titleMedium)
    GlassCard{
-    ScanGlyph(waiting||scanning||loadingTemplate,success)
+    ScanGlyph(waiting||scanning||loadingTemplate||nfcReady,success)
     Text(if(success)"Unlocked" else "Unlock $label",style=MaterialTheme.typography.headlineSmall,fontWeight=FontWeight.Bold)
-    if(loadingTemplate)Text("Preparing face check…") else if(!scanning||success)Text(message)
+    if(loadingTemplate&&NfcDecision.faceEnabled(nfcMode))Text("Preparing face check…") else if(!scanning||success)Text(message)
+    if(!success&&nfcMode!=NfcPolicy.OFF){
+     Text(nfcMessage.ifBlank{"Tap your NFC key"},style=MaterialTheme.typography.bodyMedium,color=ice)
+     if(!nfcReady&&!nfcSeen&&!forcePin&&::nfcReader.isInitialized&&nfcReader.available&&!nfcReader.enabled)TextButton(onClick={try{startActivity(Intent(Settings.ACTION_NFC_SETTINGS))}catch(_:Exception){nfcMessage="Open Android NFC settings manually."}}){Text("Turn on NFC")}
+    }
     if(!success){
      if(scanning&&enrolled!=null){
       FaceScanner(enroll=false,templates=enrolled.orEmpty(),onDone={
-       scanning=false;accept()
+       faceMatched()
       },onError={reason->
        scanning=false;cameraAttempts++;message=reason
       },onCancel={scanning=false;message="Enter PIN or retry camera."})
-     }else if(!loadingTemplate&&enrolled!=null&&cameraAttempts<3){
+     }else if(!forcePin&&!faceSeen&&NfcDecision.faceEnabled(nfcMode)&&!loadingTemplate&&enrolled!=null&&cameraAttempts<3){
       OutlinedButton(onClick={scanning=true},modifier=Modifier.fillMaxWidth()){Text("Scan face (experimental)")}
      }
-     if(!scanning&&!loadingTemplate)OutlinedButton(enabled=!waiting&&!busy&&failures<3,onClick={authenticate()},modifier=Modifier.fillMaxWidth()){Text(if(waiting)"Authenticating…" else "Use Android biometric")}
-     if(!scanning&&!loadingTemplate){
+     if(!scanning&&(!loadingTemplate||forcePin||nfcMode==NfcPolicy.NFC_ONLY||nfcMode==NfcPolicy.NFC_AND_PIN)){
+     Text(if(nfcMode==NfcPolicy.NFC_AND_PIN&&nfcSeen)"Complete with PIN" else "PIN recovery",style=MaterialTheme.typography.bodySmall)
      PinField("PIN",pin,{pin=it})
      if(seconds>0)Text("Try PIN again in $seconds seconds")
      Button(enabled=!scanning&&!waiting&&!busy&&seconds==0L&&Vault.validPin(pin),onClick={
