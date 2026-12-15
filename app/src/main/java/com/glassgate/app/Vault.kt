@@ -59,15 +59,11 @@ object Vault {
   .mapNotNull{val pkg=it.activityInfo.packageName;if(eligible(c,pkg))AppEntry(it.loadLabel(c.packageManager).toString(),pkg)else null}
   .distinctBy{it.pkg}.sortedBy{it.label.lowercase()}
 }
-object Sessions{
- private val unlocked=mutableMapOf<String,Long?>()
- @Synchronized fun grant(pkg:String){unlocked[pkg]=null}
- @Synchronized fun valid(pkg:String):Boolean{
-  if(!unlocked.containsKey(pkg))return false
-  val expiry=unlocked[pkg]
-  if(expiry!=null&&SystemClock.elapsedRealtime()>=expiry){unlocked.remove(pkg);return false}
-  unlocked[pkg]=null;return true
- }
- @Synchronized fun leave(pkg:String,seconds:Int){if(unlocked.containsKey(pkg)&&unlocked[pkg]==null)unlocked[pkg]=SystemClock.elapsedRealtime()+seconds*1000L}
- @Synchronized fun clear(){unlocked.clear()}
+object Sessions {
+ private val state=SessionState { SystemClock.elapsedRealtime() }
+ fun beginHandoff(pkg:String)=state.beginHandoff(pkg)
+ fun observe(pkg:String,interval:(String)->Int)=state.observe(pkg,interval)
+ fun valid(pkg:String)=state.valid(pkg)
+ fun revoke(pkg:String)=state.revoke(pkg)
+ fun clear()=state.clear()
 }

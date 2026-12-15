@@ -2,7 +2,7 @@ plugins { id("com.android.application"); id("org.jetbrains.kotlin.android"); id(
 android {
  namespace = "com.glassgate.app"
  compileSdk = 35
- defaultConfig { applicationId = "com.glassgate.app"; minSdk = 33; targetSdk = 34; versionCode = 2; versionName = "1.1" }
+ defaultConfig { applicationId = "com.glassgate.app"; minSdk = 33; targetSdk = 34; versionCode = 3; versionName = "1.2" }
  buildFeatures { compose = true }
  compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
 }

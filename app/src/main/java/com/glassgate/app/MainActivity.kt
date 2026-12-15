@@ -23,6 +23,10 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
@@ -134,16 +138,16 @@ class MainActivity:ComponentActivity(){
 class GateActivity:ComponentActivity(){
  companion object{@Volatile var visible=false}
  private var signal:CancellationSignal?=null
- private var pkg="";private var launchAfter=false;private var passed=false
+ private var pkg="";private var passed=false
  private var waiting by mutableStateOf(false)
- private var message by mutableStateOf("Choose biometric unlock or your PIN.")
+ private var message by mutableStateOf("Use camera face check or PIN.")
  private var failures by mutableIntStateOf(0)
  private var success by mutableStateOf(false)
  private var scanning by mutableStateOf(false)
  private var cameraAttempts by mutableIntStateOf(0)
  override fun onCreate(savedInstanceState:Bundle?){
   super.onCreate(savedInstanceState);window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
-  pkg=intent.getStringExtra("pkg").orEmpty();launchAfter=intent.getBooleanExtra("launch",false)
+  pkg=intent.getStringExtra("pkg").orEmpty()
   if(!Vault.hasPin(this)||pkg !in Vault.selected(this)||!Vault.eligible(this,pkg)){finish();return}
   setContent{GlassTheme{Gate()}}
  }
@@ -169,11 +173,19 @@ class GateActivity:ComponentActivity(){
  private fun accept(){
   scanning=false
   if(passed||isFinishing||getSystemService(KeyguardManager::class.java).isKeyguardLocked)return
-  passed=true;success=true;message="Unlocked";Sessions.grant(pkg)
+  passed=true;success=true;message="Unlocked"
  }
  private fun complete(){
-  if(launchAfter)try{packageManager.getLaunchIntentForPackage(pkg)?.let{startActivity(it)}}catch(_:Exception){}
-  finish()
+  if(!passed||isFinishing||getSystemService(KeyguardManager::class.java).isKeyguardLocked){finish();return}
+  val target=packageManager.getLaunchIntentForPackage(pkg)
+  if(target==null){passed=false;success=false;message="App is no longer available.";return}
+  try{
+   Sessions.beginHandoff(pkg)
+   startActivity(target.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+   finish()
+  }catch(_:Exception){
+   Sessions.revoke(pkg);passed=false;success=false;message="Android could not open the app. Try again."
+  }
  }
  @Composable private fun Gate(){
   var pin by remember{mutableStateOf("")};var busy by remember{mutableStateOf(false)}
@@ -183,13 +195,13 @@ class GateActivity:ComponentActivity(){
   LaunchedEffect(Unit){while(true){seconds=Vault.waitSeconds(this@GateActivity);delay(1000)}}
   LaunchedEffect(success){if(success){delay(320);complete()}}
   val enrolled=remember{FaceStore.load(this@GateActivity)}
-  LaunchedEffect(Unit){if(enrolled!=null&&androidx.core.content.ContextCompat.checkSelfPermission(this@GateActivity,android.Manifest.permission.CAMERA)==android.content.pm.PackageManager.PERMISSION_GRANTED)scanning=true}
+  LaunchedEffect(Unit){if(enrolled!=null&&androidx.core.content.ContextCompat.checkSelfPermission(this@GateActivity,android.Manifest.permission.CAMERA)==android.content.pm.PackageManager.PERMISSION_GRANTED){scanning=true;message="Front camera is checking your face."}else if(enrolled==null)message="Enroll your face again in settings for the updated scanner, or use PIN."}
   Column(Modifier.fillMaxWidth().padding(24.dp),verticalArrangement=Arrangement.spacedBy(14.dp)){
    Text("GlassFaceLock",color=ice,style=MaterialTheme.typography.titleMedium)
    GlassCard{
     ScanGlyph(waiting||scanning,success)
     Text(if(success)"Unlocked" else "Unlock $label",style=MaterialTheme.typography.headlineSmall,fontWeight=FontWeight.Bold)
-    Text(message)
+    if(!scanning||success)Text(message)
     if(!success){
      if(scanning&&enrolled!=null){
       FaceScanner(enroll=false,templates=enrolled,onDone={
@@ -200,7 +212,8 @@ class GateActivity:ComponentActivity(){
      }else if(enrolled!=null&&cameraAttempts<3){
       OutlinedButton(onClick={scanning=true},modifier=Modifier.fillMaxWidth()){Text("Scan face (experimental)")}
      }
-     Button(enabled=!scanning&&!waiting&&!busy&&failures<3,onClick={authenticate()},modifier=Modifier.fillMaxWidth()){Text(if(waiting)"Authenticating…" else "Use Android biometric")}
+     if(!scanning)OutlinedButton(enabled=!waiting&&!busy&&failures<3,onClick={authenticate()},modifier=Modifier.fillMaxWidth()){Text(if(waiting)"Authenticating…" else "Use Android biometric")}
+     if(!scanning){
      PinField("PIN",pin,{pin=it})
      if(seconds>0)Text("Try PIN again in $seconds seconds")
      Button(enabled=!scanning&&!waiting&&!busy&&seconds==0L&&Vault.validPin(pin),onClick={
@@ -210,32 +223,56 @@ class GateActivity:ComponentActivity(){
        busy=false;pin="";if(ok)accept()else{message="PIN not accepted";seconds=Vault.waitSeconds(this@GateActivity)}
       }
      },modifier=Modifier.fillMaxWidth()){Text("Unlock")}
-     TextButton(onClick={signal?.cancel();startActivity(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));finish()}){Text("Return to Home")}
+     }
+     TextButton(onClick={signal?.cancel();scanning=false;startActivity(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));finish()}){Text("Return to Home")}
     }
    }
   }
  }
 }
 @Composable internal fun ScanGlyph(active:Boolean,done:Boolean){
- val transition=rememberInfiniteTransition(label="scan")
- val pulse by transition.animateFloat(initialValue=0f,targetValue=1f,animationSpec=infiniteRepeatable(tween(900),RepeatMode.Reverse),label="pulse")
- val morph by animateFloatAsState(if(done)1f else 0f,tween(250),label="success")
- Canvas(Modifier.fillMaxWidth().height(94.dp)){
-  val cx=size.width/2;val cy=size.height/2;val r=size.height*.36f;val leg=r*.42f;val sw=3.dp.toPx()
-  if(morph<1f){
-   val col=ice.copy(alpha=(1f-morph)*(if(active).45f+.55f*pulse else .85f))
-   for(sx in listOf(-1,1))for(sy in listOf(-1,1)){
-    val x=cx+sx*r;val y=cy+sy*r
-    drawLine(col,Offset(x,y),Offset(x-sx*leg,y),sw,StrokeCap.Round)
-    drawLine(col,Offset(x,y),Offset(x,y-sy*leg),sw,StrokeCap.Round)
+ val spin=rememberInfiniteTransition(label="scan")
+ val sweep by spin.animateFloat(0f,360f,infiniteRepeatable(tween(1450,easing=LinearEasing)),label="sweep")
+ val pulse by spin.animateFloat(.96f,1.035f,infiniteRepeatable(tween(760,easing=FastOutSlowInEasing),RepeatMode.Reverse),label="breath")
+ val morph by animateFloatAsState(if(done)1f else 0f,spring(dampingRatio=.72f,stiffness=440f),label="success")
+ val m=morph.coerceIn(0f,1f)
+ Canvas(Modifier.fillMaxWidth().height(132.dp)){
+  val center=Offset(size.width/2,size.height/2)
+  val r=size.height*.33f
+  val sw=2.6.dp.toPx()
+  val faceColor=Color(0xFFF4FAFF)
+  drawCircle(Brush.radialGradient(listOf(Color(0x338BC8FF),Color.Transparent),center,r*1.75f),r*1.7f,center)
+  scale(if(active&&!done)pulse else 1f, pivot=center){
+   if(m<.99f){
+    val col=faceColor.copy(alpha=1f-m)
+    val leg=r*.34f
+    for(sx in listOf(-1,1))for(sy in listOf(-1,1)){
+     val x=center.x+sx*r;val y=center.y+sy*r;val bend=r*.16f
+     val p=Path().apply{moveTo(x-sx*leg,y);lineTo(x-sx*bend,y);quadraticBezierTo(x,y,x,y-sy*bend);lineTo(x,y-sy*leg)}
+     drawPath(p,col,style=Stroke(sw,cap=StrokeCap.Round))
+    }
+    drawLine(col,Offset(center.x-r*.34f,center.y-r*.35f),Offset(center.x-r*.34f,center.y-r*.17f),sw,StrokeCap.Round)
+    drawLine(col,Offset(center.x+r*.34f,center.y-r*.35f),Offset(center.x+r*.34f,center.y-r*.17f),sw,StrokeCap.Round)
+    val nose=Path().apply{moveTo(center.x+r*.025f,center.y-r*.33f);lineTo(center.x-r*.08f,center.y+r*.10f);quadraticBezierTo(center.x-r*.08f,center.y+r*.18f,center.x+r*.08f,center.y+r*.18f)}
+    drawPath(nose,col,style=Stroke(sw*.8f,cap=StrokeCap.Round))
+    val smile=Path().apply{moveTo(center.x-r*.42f,center.y+r*.28f);quadraticBezierTo(center.x,center.y+r*.72f,center.x+r*.42f,center.y+r*.28f)}
+    drawPath(smile,col,style=Stroke(sw,cap=StrokeCap.Round))
+    if(active){
+     val radius=r*1.23f;val tl=Offset(center.x-radius,center.y-radius)
+     drawCircle(Color(0x247DCCFF),radius,center,style=Stroke(sw*.65f))
+     drawArc(Brush.sweepGradient(listOf(Color.Transparent,Color(0xFFB8ECFF),Color.Transparent),center),sweep,92f,false,tl,Size(radius*2,radius*2),style=Stroke(sw*1.4f,cap=StrokeCap.Round))
+     drawArc(Color(0xFFC7F0FF),sweep+65f,24f,false,tl,Size(radius*2,radius*2),style=Stroke(sw,cap=StrokeCap.Round))
+    }
    }
-   drawCircle(col,r*.075f,Offset(cx-r*.32f,cy-r*.18f));drawCircle(col,r*.075f,Offset(cx+r*.32f,cy-r*.18f))
-   drawArc(col,15f,150f,false,topLeft=Offset(cx-r*.36f,cy-r*.07f),size=androidx.compose.ui.geometry.Size(r*.72f,r*.46f),style=androidx.compose.ui.graphics.drawscope.Stroke(sw,cap=StrokeCap.Round))
-   if(active)drawLine(col.copy(alpha=.55f),Offset(cx-r*.8f,cy-r*.7f+1.4f*r*pulse),Offset(cx+r*.8f,cy-r*.7f+1.4f*r*pulse),sw)
-  }
-  if(morph>0f){
-   val col=ice.copy(alpha=morph);drawLine(col,Offset(cx-r*.6f,cy),Offset(cx-r*.13f,cy+r*.42f),sw*1.5f,StrokeCap.Round)
-   drawLine(col,Offset(cx-r*.13f,cy+r*.42f),Offset(cx+r*.67f,cy-r*.52f),sw*1.5f,StrokeCap.Round)
+   if(m>0f){
+    val col=Color(0xFFD0FFED).copy(alpha=m)
+    drawCircle(col.copy(alpha=m*.12f),r*1.10f,center)
+    drawCircle(col,r*1.08f,center,style=Stroke(sw))
+    val a=Offset(center.x-r*.50f,center.y);val b=Offset(center.x-r*.12f,center.y+r*.38f);val c=Offset(center.x+r*.52f,center.y-r*.35f)
+    val first=(m*2f).coerceIn(0f,1f);val second=(m*2f-1f).coerceIn(0f,1f)
+    drawLine(col,a,Offset(a.x+(b.x-a.x)*first,a.y+(b.y-a.y)*first),sw*1.5f,StrokeCap.Round)
+    if(second>0f)drawLine(col,b,Offset(b.x+(c.x-b.x)*second,b.y+(c.y-b.y)*second),sw*1.5f,StrokeCap.Round)
+   }
   }
  }
 }

@@ -9,7 +9,7 @@
  <activity android:name=".MainActivity" android:exported="true">
  <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>
  </activity>
- <activity android:name=".GateActivity" android:exported="false" android:excludeFromRecents="true" android:screenOrientation="portrait"/>
+ <activity android:name=".GateActivity" android:exported="false" android:excludeFromRecents="true" android:taskAffinity="com.glassgate.app.gate" android:screenOrientation="portrait"/>
  <activity android:name=".EnrollmentActivity" android:exported="false" android:excludeFromRecents="true" android:screenOrientation="portrait"/>
  <service android:name=".ForegroundMonitor" android:exported="true" android:label="GlassFaceLock optional foreground monitor" android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
  <intent-filter><action android:name="android.accessibilityservice.AccessibilityService"/></intent-filter>
