@@ -212,15 +212,15 @@ class GateActivity:ComponentActivity(){
   setContent{GlassTheme(translucent=glassBlur){Gate()}}
  }
  override fun onStart(){
-  super.onStart()
+  super.onStart();visible=true
   try{val wm=getSystemService(WindowManager::class.java);applyBlur(wm.isCrossWindowBlurEnabled);wm.addCrossWindowBlurEnabledListener(mainExecutor,blurListener);blurRegistered=true}catch(_:Exception){applyBlur(false)}
  }
  override fun onStop(){
   if(blurRegistered){try{getSystemService(WindowManager::class.java).removeCrossWindowBlurEnabledListener(blurListener)}catch(_:Exception){};blurRegistered=false}
-  super.onStop()
+  visible=false;super.onStop()
  }
  override fun onResume(){super.onResume();visible=true;ForegroundMonitor.gateShown(pkg)}
- override fun onPause(){visible=false;scanning=false;super.onPause()}
+ override fun onPause(){scanning=false;super.onPause()}
  override fun onDestroy(){signal?.cancel();visible=false;super.onDestroy()}
  private fun authenticate(){
   if(waiting||passed||failures>=3)return
@@ -249,10 +249,11 @@ class GateActivity:ComponentActivity(){
   if(target==null){passed=false;success=false;message="App is no longer available.";return}
   try{
    Sessions.beginHandoff(pkg)
+   visible=false
    startActivity(target.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
    finish()
   }catch(_:Exception){
-   Sessions.revoke(pkg);passed=false;success=false;message="Android could not open the app. Try again."
+   visible=true;Sessions.revoke(pkg);passed=false;success=false;message="Android could not open the app. Try again."
   }
  }
  @Composable private fun Gate(){

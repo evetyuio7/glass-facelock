@@ -3,8 +3,6 @@ package com.glassgate.app
 import android.Manifest
 import android.content.Context
 import android.content.pm.PackageManager
-import android.graphics.Bitmap
-import android.graphics.Matrix
 import android.os.Bundle
 import android.os.SystemClock
 import android.security.keystore.KeyGenParameterSpec
@@ -76,10 +74,24 @@ object FaceStore {
  }catch(_:Exception){null}
  fun clear(c:Context){prefs(c).edit().clear().commit();try{KeyStore.getInstance("AndroidKeyStore").apply{load(null);deleteEntry(ALIAS)}}catch(_:Exception){}}
 }
+/** Read only the small aligned region from the Y plane; no full-frame bitmap. */
+class LumaFrame(private val image:ImageProxy){
+ private val rotation=image.imageInfo.rotationDegrees
+ private val w=image.width;private val h=image.height
+ val width=if(rotation==90||rotation==270)h else w
+ val height=if(rotation==90||rotation==270)w else h
+ private val plane=image.planes[0];private val buffer=plane.buffer.duplicate()
+ private val start=buffer.position()
+ fun sample(x:Int,y:Int):Float{
+  val rx=when(rotation){90->y;180->w-1-x;270->w-1-y;else->x}
+  val ry=when(rotation){90->h-1-x;180->h-1-y;270->x;else->y}
+  return (buffer.get(start+ry*plane.rowStride+rx*plane.pixelStride).toInt() and 255).toFloat()
+ }
+}
 object FaceMath {
- fun descriptor(bitmap:Bitmap,face:Face):FloatArray?{
+ fun descriptor(frame:LumaFrame,face:Face):FloatArray?{
   val r=face.boundingBox
-  if(r.width()<100||r.height()<100||r.left<0||r.top<0||r.right>bitmap.width||r.bottom>bitmap.height)return null
+  if(r.width()<100||r.height()<100||r.left<0||r.top<0||r.right>frame.width||r.bottom>frame.height)return null
   val e1=face.getLandmark(FaceLandmark.LEFT_EYE)?.position?:return null
   val e2=face.getLandmark(FaceLandmark.RIGHT_EYE)?.position?:return null
   val left=if(e1.x<e2.x)e1 else e2;val right=if(e1.x<e2.x)e2 else e1
@@ -92,9 +104,9 @@ object FaceMath {
    val xx=((x+.5f)/24f*1.95f-.975f)*dist
    val yy=((y+.5f)/24f*2.15f-.65f)*dist
    val px=cx+ux*xx-uy*yy;val py=cy+uy*xx+ux*yy
-   if(px<0||py<0||px>=bitmap.width-1||py>=bitmap.height-1)return null
+   if(px<0||py<0||px>=frame.width-1||py>=frame.height-1)return null
    val ix=px.toInt();val iy=py.toInt();val fx=px-ix;val fy=py-iy
-   fun luma(xx:Int,yy:Int)=android.graphics.Color.red(bitmap.getPixel(xx,yy)).toFloat()
+   fun luma(xx:Int,yy:Int)=frame.sample(xx,yy)
    a[y*24+x]=(luma(ix,iy)*(1-fx)+luma(ix+1,iy)*fx)*(1-fy)+(luma(ix,iy+1)*(1-fx)+luma(ix+1,iy+1)*fx)*fy
   }
   val mean=a.average().toFloat();if(mean<38f||mean>225f)return null
@@ -137,6 +149,7 @@ class EnrollmentActivity:ComponentActivity(){
   }}
  }
 }
+@androidx.annotation.OptIn(androidx.camera.core.ExperimentalGetImage::class)
 @Composable internal fun FaceScanner(enroll:Boolean,templates:List<FloatArray>,onDone:(List<FloatArray>)->Unit,onError:(String)->Unit,onCancel:()->Unit){
  val context=LocalContext.current
  val activity=context as ComponentActivity
@@ -159,7 +172,7 @@ class EnrollmentActivity:ComponentActivity(){
  LaunchedEffect(Unit){delay(if(enroll)45_000 else 16_000);latestError("Scan timed out. Try again or use PIN.")}
  DisposableEffect(activity){
   val executor=Executors.newSingleThreadExecutor()
-  val detector=FaceDetection.getClient(FaceDetectorOptions.Builder().setPerformanceMode(FaceDetectorOptions.PERFORMANCE_MODE_ACCURATE)
+  val detector=FaceDetection.getClient(FaceDetectorOptions.Builder().setPerformanceMode(if(enroll)FaceDetectorOptions.PERFORMANCE_MODE_ACCURATE else FaceDetectorOptions.PERFORMANCE_MODE_FAST)
    .setLandmarkMode(FaceDetectorOptions.LANDMARK_MODE_ALL)
    .setClassificationMode(FaceDetectorOptions.CLASSIFICATION_MODE_ALL).enableTracking().build())
   val future=ProcessCameraProvider.getInstance(context)
@@ -168,19 +181,14 @@ class EnrollmentActivity:ComponentActivity(){
   val samples=mutableListOf<FloatArray>()
   var good=0
   val main=ContextCompat.getMainExecutor(context)
-  val analysis=ImageAnalysis.Builder().setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST).build()
+  val analysis=ImageAnalysis.Builder().setTargetResolution(android.util.Size(640,480)).setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST).build()
   analysis.setAnalyzer(executor){image->
    if(disposed.get()||completed.get()){image.close();return@setAnalyzer}
-   var bitmap:Bitmap?=null
    try{
-    val w=image.width;val h=image.height;val plane=image.planes[0];val buf=plane.buffer;val stride=plane.rowStride;val step=plane.pixelStride
-    val pixels=IntArray(w*h)
-    val start=buf.position()
-    for(y in 0 until h)for(x in 0 until w){val g=buf.get(start+y*stride+x*step).toInt() and 255;pixels[y*w+x]=(0xff000000.toInt() or (g shl 16) or (g shl 8) or g)}
-    val raw=Bitmap.createBitmap(pixels,w,h,Bitmap.Config.ARGB_8888)
-    bitmap=if(image.imageInfo.rotationDegrees==0)raw else Bitmap.createBitmap(raw,0,0,w,h,Matrix().apply{postRotate(image.imageInfo.rotationDegrees.toFloat())},true).also{if(it!==raw)raw.recycle()}
-    val frame=bitmap!!
-    detector.process(InputImage.fromBitmap(frame,0)).addOnSuccessListener(main){faces->
+    val media=image.image
+    if(media==null){image.close();return@setAnalyzer}
+    val frame=LumaFrame(image)
+    detector.process(InputImage.fromMediaImage(media,image.imageInfo.rotationDegrees)).addOnSuccessListener(main){faces->
      if(disposed.get()||completed.get())return@addOnSuccessListener
      val face=faces.singleOrNull()
      if(face==null||abs(face.headEulerAngleY)>18||abs(face.headEulerAngleZ)>18||abs(face.headEulerAngleX)>20){
@@ -194,7 +202,9 @@ class EnrollmentActivity:ComponentActivity(){
       if(l>.7f&&r>.7f){if(openSeen&&closedSeen){blinkAt=now;closedSeen=false};openSeen=true}
       else if(openSeen&&l<.35f&&r<.35f)closedSeen=true
      }
-     val d=FaceMath.descriptor(frame,face)
+     if(!enroll&&(blinkAt==0L||now-blinkAt>3500)){status="Blink once, then look straight ahead";good=0;return@addOnSuccessListener}
+     if(l==null||r==null||l<.65f||r<.65f){good=0;return@addOnSuccessListener}
+     val d=try{FaceMath.descriptor(frame,face)}catch(_:Exception){null}
      if(d==null){good=0;status="Move a little closer into even lighting";return@addOnSuccessListener}
      if(enroll){
       if(now-lastSample>850&&l!=null&&r!=null&&l>.7f&&r>.7f){
@@ -202,15 +212,13 @@ class EnrollmentActivity:ComponentActivity(){
        if(samples.size==5){completed.set(true);latestDone(samples.toList())}
       }
      }else{
-      if(blinkAt==0L||now-blinkAt>3500){status="Blink once, then look straight ahead";good=0;return@addOnSuccessListener}
-      if(l==null||r==null||l<.65f||r<.65f){good=0;return@addOnSuccessListener}
       val scores=templates.map{FaceMath.similarity(it,d)}.sortedDescending()
       if(scores.size>=2&&scores[0]>=.86f&&scores[1]>=.80f){good++;status="Checking local face template…";if(good>=3){completed.set(true);latestDone(emptyList())}}
       else{good=0;status="Face not matched · try steady lighting or use PIN"}
      }
     }.addOnFailureListener(main){if(!disposed.get()&&!completed.get())status="Face detection unavailable"}
-     .addOnCompleteListener(main){frame.recycle();image.close()}
-   }catch(_:Exception){bitmap?.recycle();image.close();main.execute{if(!disposed.get()&&!completed.get())latestError("Camera frame unavailable.")}}
+     .addOnCompleteListener(main){image.close()}
+   }catch(_:Exception){image.close();main.execute{if(!disposed.get()&&!completed.get())latestError("Camera frame unavailable.")}}
   }
   future.addListener({
    if(!disposed.get())try{
