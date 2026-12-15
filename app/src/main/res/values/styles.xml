@@ -4,4 +4,10 @@
  <item name="android:windowBackground">#111A28</item><item name="android:statusBarColor">#111A28</item><item name="android:navigationBarColor">#111A28</item>
  <item name="android:windowLightStatusBar">false</item>
  </style>
+ <style name="GateTheme" parent="AppTheme">
+  <item name="android:windowIsTranslucent">true</item>
+  <item name="android:windowBackground">@android:color/transparent</item>
+  <item name="android:backgroundDimEnabled">true</item>
+  <item name="android:windowDisablePreview">true</item>
+ </style>
 </resources>

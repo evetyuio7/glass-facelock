@@ -27,6 +27,13 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.scale
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.draw.clip
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.platform.LocalFocusManager
+import java.util.function.Consumer
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
@@ -42,14 +49,26 @@ import kotlinx.coroutines.delay
 private val ink=Color(0xFF111A28)
 private val ice=Color(0xFFB2DFFF)
 private val scheme=darkColorScheme(primary=ice,onPrimary=ink,background=ink,surface=Color(0xFF202D43),onSurface=Color.White)
-@Composable internal fun GlassTheme(content:@Composable ()->Unit){
+@Composable internal fun GlassTheme(translucent:Boolean=false,content:@Composable ()->Unit){
  MaterialTheme(colorScheme=scheme){
-  Box(Modifier.fillMaxSize().background(Brush.radialGradient(listOf(Color(0xFF394B72),ink),radius=1100f)),contentAlignment=Alignment.Center){content()}
+  Box(Modifier.fillMaxSize().background(Brush.verticalGradient(
+   if(translucent)listOf(Color(0x69374761),Color(0x99202C42),Color(0xBA101723))
+   else listOf(Color(0xFF293950),Color(0xFF151E2C),Color(0xFF0D1420))
+  )),contentAlignment=Alignment.Center){content()}
  }
 }
 @Composable internal fun GlassCard(content:@Composable ColumnScope.()->Unit){
- val shape=RoundedCornerShape(28.dp)
- Column(Modifier.fillMaxWidth().background(Brush.verticalGradient(listOf(Color(0x35C0DEFF),Color(0x101D3350))),shape).border(1.dp,Color(0x55D1E9FF),shape).padding(20.dp),verticalArrangement=Arrangement.spacedBy(12.dp),content=content)
+ val shape=RoundedCornerShape(30.dp)
+ Box(Modifier.fillMaxWidth().shadow(16.dp,shape,clip=false).clip(shape)
+  .background(Brush.verticalGradient(listOf(Color(0x7AB5D2EF),Color(0x3C667E9D),Color(0x80314560))))
+  .border(1.dp,Brush.linearGradient(listOf(Color(0xD4F3FAFF),Color(0x267E9DBC),Color(0x99C4E4FF))),shape)){
+  Canvas(Modifier.matchParentSize()){
+   val w=size.width;val h=size.height
+   drawRoundRect(Brush.radialGradient(listOf(Color(0x50FFFFFF),Color.Transparent),Offset(w*.12f,0f),w*.85f),size=size,cornerRadius=androidx.compose.ui.geometry.CornerRadius(30.dp.toPx()))
+   drawRoundRect(Brush.radialGradient(listOf(Color(0x253EAEFF),Color.Transparent),Offset(w*.92f,h),w*.64f),size=size,cornerRadius=androidx.compose.ui.geometry.CornerRadius(30.dp.toPx()))
+  }
+  Column(Modifier.fillMaxWidth().padding(18.dp),verticalArrangement=Arrangement.spacedBy(11.dp),content=content)
+ }
 }
 @Composable internal fun PinField(label:String,value:String,change:(String)->Unit){
  OutlinedTextField(value,{change(it.filter{c->c in '0'..'9'}.take(12))},label={Text(label)},singleLine=true,visualTransformation=PasswordVisualTransformation(),keyboardOptions=KeyboardOptions(keyboardType=KeyboardType.NumberPassword),modifier=Modifier.fillMaxWidth())
@@ -69,9 +88,29 @@ class MainActivity:ComponentActivity(){
   var status by remember{mutableStateOf("")};var busy by remember{mutableStateOf(false)}
   var facePin by remember{mutableStateOf("")}
   val scope=rememberCoroutineScope()
+  var tab by rememberSaveable{mutableStateOf(if(Vault.hasPin(this@MainActivity))0 else 1)}
+  var query by rememberSaveable{mutableStateOf("")}
+  val monitor by ForegroundMonitor.status.collectAsState()
+  val filtered=remember(apps,query,selected){apps.filter{it.label.contains(query.trim(),true)||it.pkg.contains(query.trim(),true)}.sortedWith(compareBy<AppEntry>{it.pkg !in selected}.thenBy{it.label.lowercase()})}
+  val focus=LocalFocusManager.current
   LaunchedEffect(Unit){apps=withContext(Dispatchers.IO){Vault.apps(this@MainActivity)}}
   LazyColumn(Modifier.fillMaxSize().padding(horizontal=18.dp),contentPadding=PaddingValues(vertical=24.dp),verticalArrangement=Arrangement.spacedBy(12.dp)){
-   item{Text("GlassFaceLock",style=MaterialTheme.typography.headlineLarge,fontWeight=FontWeight.Bold);Text("Personal app convenience gate",color=ice)}
+   item{
+    Text("GlassFaceLock",style=MaterialTheme.typography.headlineLarge,fontWeight=FontWeight.Bold)
+    Text("Personal app convenience gate",color=ice)
+    Spacer(Modifier.height(12.dp))
+    GlassCard{
+     Text(if(enabled&&monitor.connected)"Automatic gate enabled" else if(enabled)"Monitor not connected" else "Automatic gate off",style=MaterialTheme.typography.titleMedium,fontWeight=FontWeight.SemiBold)
+     Text(monitor.detail,style=MaterialTheme.typography.bodySmall)
+     if(!monitor.connected)TextButton(onClick={startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))}){Text("Accessibility settings")}
+    }
+    Spacer(Modifier.height(10.dp))
+    Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(8.dp)){
+     if(tab==0)Button(onClick={tab=0},modifier=Modifier.weight(1f)){Text("Apps")}else OutlinedButton(onClick={tab=0},modifier=Modifier.weight(1f)){Text("Apps")}
+     if(tab==1)Button(onClick={tab=1},modifier=Modifier.weight(1f)){Text("Settings")}else OutlinedButton(onClick={tab=1},modifier=Modifier.weight(1f)){Text("Settings")}
+    }
+   }
+   if(tab==1){
    item{
     GlassCard{
      Text("Authentication",fontWeight=FontWeight.Bold)
@@ -114,8 +153,16 @@ class MainActivity:ComponentActivity(){
      Text("Disable at any time. System and known safety-related apps are excluded.",style=MaterialTheme.typography.bodySmall)
     }
    }
-   item{Text("Selected apps · ${selected.size}",style=MaterialTheme.typography.titleLarge)}
-   items(apps,key={it.pkg}){a->
+   }else{
+   item{
+    Text("Your apps · ${selected.size} selected",style=MaterialTheme.typography.titleLarge)
+    Spacer(Modifier.height(8.dp))
+    OutlinedTextField(value=query,onValueChange={query=it},modifier=Modifier.fillMaxWidth(),singleLine=true,shape=RoundedCornerShape(24.dp),label={Text("Search apps")},placeholder={Text("Name or package")},trailingIcon={if(query.isNotEmpty())TextButton(onClick={query=""}){Text("Clear")}},keyboardOptions=KeyboardOptions(imeAction=ImeAction.Search),keyboardActions=KeyboardActions(onSearch={focus.clearFocus()}))
+    Text("${filtered.size} matching apps",style=MaterialTheme.typography.bodySmall,color=ice)
+    if(!hasPin)TextButton(onClick={tab=1}){Text("Set up a PIN first")}
+   }
+   if(filtered.isEmpty())item{Text("No matching eligible apps.")}
+   items(filtered,key={it.pkg}){a->
     GlassCard{
      Row(verticalAlignment=Alignment.CenterVertically){
       Column(Modifier.weight(1f)){Text(a.label,fontWeight=FontWeight.Medium);Text(a.pkg,style=MaterialTheme.typography.bodySmall)}
@@ -131,6 +178,7 @@ class MainActivity:ComponentActivity(){
      TextButton(enabled=hasPin&&a.pkg in selected,onClick={startActivity(Intent(this@MainActivity,GateActivity::class.java).putExtra("pkg",a.pkg).putExtra("launch",true))}){Text("Open with GlassFaceLock")}
     }
    }
+   }
    item{Text("Convenience only. Android remains in control. Camera permission is optional and used only on visible enrollment or gate screens. No internet, overlay, notification or storage permission.",style=MaterialTheme.typography.bodySmall)}
   }
  }
@@ -145,13 +193,33 @@ class GateActivity:ComponentActivity(){
  private var success by mutableStateOf(false)
  private var scanning by mutableStateOf(false)
  private var cameraAttempts by mutableIntStateOf(0)
+ private var glassBlur by mutableStateOf(false)
+ private val blurListener=Consumer<Boolean>{available->applyBlur(available)}
+ private var blurRegistered=false
+ private fun applyBlur(available:Boolean){
+  glassBlur=available
+  window.attributes=window.attributes.apply{
+   blurBehindRadius=if(available)(34*resources.displayMetrics.density).toInt() else 0
+   dimAmount=if(available).32f else .65f
+  }
+ }
  override fun onCreate(savedInstanceState:Bundle?){
   super.onCreate(savedInstanceState);window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
   pkg=intent.getStringExtra("pkg").orEmpty()
   if(!Vault.hasPin(this)||pkg !in Vault.selected(this)||!Vault.eligible(this,pkg)){finish();return}
-  setContent{GlassTheme{Gate()}}
+  window.addFlags(WindowManager.LayoutParams.FLAG_BLUR_BEHIND or WindowManager.LayoutParams.FLAG_DIM_BEHIND)
+  window.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(android.graphics.Color.TRANSPARENT))
+  setContent{GlassTheme(translucent=glassBlur){Gate()}}
  }
- override fun onResume(){super.onResume();visible=true}
+ override fun onStart(){
+  super.onStart()
+  try{val wm=getSystemService(WindowManager::class.java);applyBlur(wm.isCrossWindowBlurEnabled);wm.addCrossWindowBlurEnabledListener(mainExecutor,blurListener);blurRegistered=true}catch(_:Exception){applyBlur(false)}
+ }
+ override fun onStop(){
+  if(blurRegistered){try{getSystemService(WindowManager::class.java).removeCrossWindowBlurEnabledListener(blurListener)}catch(_:Exception){};blurRegistered=false}
+  super.onStop()
+ }
+ override fun onResume(){super.onResume();visible=true;ForegroundMonitor.gateShown(pkg)}
  override fun onPause(){visible=false;scanning=false;super.onPause()}
  override fun onDestroy(){signal?.cancel();visible=false;super.onDestroy()}
  private fun authenticate(){
